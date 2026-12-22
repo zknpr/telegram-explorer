@@ -7,12 +7,14 @@ to be importable (some helpers import telethon types/errors lazily).
 import asyncio
 import contextlib
 import io
+import json
 import os
 import shutil
 import stat
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -89,7 +91,7 @@ class TestUploadRefusesSecrets(StateDirTestCase):
     def _upload(self, path):
         def no_network():
             raise AssertionError("refused upload must not connect")
-        args = SimpleNamespace(chat="@someone", file=str(path), caption=None, voice_note=False)
+        args = SimpleNamespace(chat="@someone", file=str(path), caption=None, voice_note=False, at=None)
         orig = tc.open_client
         tc.open_client = no_network
         try:
@@ -212,13 +214,13 @@ class TestOutboundResolutionIsStrict(StateDirTestCase):
         super().tearDown()
 
     def test_send_by_ambiguous_name_raises(self):
-        args = SimpleNamespace(chat="alice", text="the contract", topic=None)
+        args = SimpleNamespace(chat="alice", text="the contract", topic=None, at=None)
         with self.assertRaises(AmbiguousMatchError):
             run(tc.cmd_send(args))
         self.assertEqual(self.fake.sent, [])
 
     def test_forward_destination_is_strict(self):
-        args = SimpleNamespace(from_chat="111", to_chat="alice", message_id=1)
+        args = SimpleNamespace(from_chat="111", to_chat="alice", message_id=1, at=None)
         with self.assertRaises(AmbiguousMatchError):
             run(tc.cmd_forward(args))
 
@@ -229,6 +231,1035 @@ class TestOutboundResolutionIsStrict(StateDirTestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             run(tc.cmd_messages(args))
         self.assertIsNotNone(tc._CACHE.entries["666"]["last_used_at"])
+
+
+class TestOutboundNeverGuessesARecipient(StateDirTestCase):
+    """Telethon's get_entity() treats a bare word as a public username, and an
+    invalid @string as a display name. Outbound commands must refuse instead of
+    handing it text that did not resolve locally."""
+
+    def setUp(self):
+        super().setUp()
+        self.orig_cache, self.orig_make = tc._CACHE, tc.make_client
+        tc._CACHE = Cache(self.outside / "cache.json")
+        self.asked = []
+        self.stale_ids = set()
+        test = self
+
+        class Client(FakeClient):
+            async def get_entity(self, peer):
+                test.asked.append(peer)
+                if getattr(peer, "user_id", None) in test.stale_ids:
+                    from telethon.errors import PeerIdInvalidError
+                    raise PeerIdInvalidError(None)
+                return User(999, "Whoever Telethon Found")
+
+            async def send_message(self, *args, **kwargs):
+                self.sent.append((args, kwargs))
+                return None
+
+        self.fake = Client()
+        tc.make_client = lambda: self.fake
+        self.orig_serialize = tc.serialize_message
+        tc.serialize_message = lambda msg: {}
+
+    def tearDown(self):
+        tc._CACHE, tc.make_client = self.orig_cache, self.orig_make
+        tc.serialize_message = self.orig_serialize
+        super().tearDown()
+
+    def _send(self, chat):
+        with contextlib.redirect_stdout(io.StringIO()):
+            run(tc.cmd_send(SimpleNamespace(chat=chat, text="hi", topic=None, at=None)))
+
+    def _assert_refused(self, chat):
+        with self.assertRaises(LookupError):
+            self._send(chat)
+        self.assertEqual(self.fake.sent, [])
+
+    def test_uncached_bare_name_is_refused_without_a_lookup(self):
+        self._assert_refused("marco")
+        self.assertEqual(self.asked, [])
+
+    def test_stale_alias_does_not_fall_back_to_a_username(self):
+        self.stale_ids.add(111)
+        tc._CACHE.entries = {"111": {
+            "id": "111", "name": "Old Friend", "type": "user", "aliases": ["marco"],
+            "last_used_at": "2026-04-01T10:00:00+00:00",
+            "first_seen_at": "2026-04-01T10:00:00+00:00"}}
+        self._assert_refused("marco")
+        self.assertNotIn("marco", self.asked)
+
+    def test_reading_a_guessed_username_does_not_make_it_sendable_by_name(self):
+        # `info marco` may look up @marco; that must not turn the stranger's
+        # self-chosen name into a known contact for the next `send marco`.
+        async def get_entity(peer):
+            self.asked.append(peer)
+            return User(999, "Marco X")
+        self.fake.get_entity = get_entity
+        for _ in range(2):  # the second read is a cache hit
+            with contextlib.redirect_stdout(io.StringIO()):
+                run(tc.cmd_messages(SimpleNamespace(chat="marco", limit=1, search=None,
+                                                    min_id=None, max_id=None, topic=None)))
+        for reference in ("marco", "Marco X", "last"):
+            with self.assertRaises(AmbiguousMatchError) as caught:
+                self._send(reference)
+            self.assertEqual([c["id"] for c in caught.exception.candidates], ["999"])
+        self.assertEqual(self.fake.sent, [])
+        # Control arm: naming the account explicitly makes it a known chat.
+        self._send("999")
+        self._send("marco")
+        self.assertEqual(len(self.fake.sent), 2)
+
+    def test_invalid_at_name_is_refused(self):
+        self._assert_refused("@Marco Rossi")
+        self.assertEqual(self.asked, [])
+
+    def test_alias_add_does_not_pin_an_alias_to_a_guess(self):
+        args = SimpleNamespace(chat="marco", aliases=["boss"])
+        with self.assertRaises(LookupError):
+            run(tc.cmd_alias_add(args))
+        self.assertEqual(self.asked, [])
+
+    def test_me_is_saved_messages_not_a_partial_name_match(self):
+        tc._CACHE.entries = {"111": {
+            "id": "111", "name": "James", "type": "user", "aliases": [],
+            "last_used_at": "2026-04-01T10:00:00+00:00",
+            "first_seen_at": "2026-04-01T10:00:00+00:00"}}
+        self._send("me")
+        self.assertEqual(self.asked, ["me"])
+
+    def test_explicit_references_still_send(self):
+        # Control arm: unambiguous references must keep working uncached.
+        for chat in ("@marco", "https://t.me/marco", "+391234567890", "12345"):
+            self._send(chat)
+        self.assertEqual(len(self.fake.sent), 4)
+
+    def test_reads_still_accept_a_bare_username(self):
+        # Control arm: only outbound commands are restricted.
+        with contextlib.redirect_stdout(io.StringIO()):
+            run(tc.cmd_messages(SimpleNamespace(chat="durov", limit=1, search=None,
+                                                min_id=None, max_id=None, topic=None)))
+        self.assertEqual(self.asked, ["durov"])
+
+
+def _channel(id_=50, **kw):
+    from telethon.tl import types
+    kw.setdefault("megagroup", True)
+    return types.Channel(id=id_, title="Team", photo=types.ChatPhotoEmpty(), date=None, access_hash=1, **kw)
+
+
+def _basic_group(id_=60):
+    from telethon.tl import types
+    return types.Chat(id=id_, title="Small", photo=types.ChatPhotoEmpty(), participants_count=2,
+                      date=None, version=1)
+
+
+def _user(id_, name, **kw):
+    from telethon.tl import types
+    return types.User(id=id_, first_name=name, access_hash=1, **kw)
+
+
+class RpcClient:
+    """Answers get_entity by ID and each request by class name; records requests."""
+
+    def __init__(self, entities, answers):
+        self.entities, self.answers, self.requests = entities, answers, []
+
+    async def connect(self):
+        pass
+
+    async def is_user_authorized(self):
+        return True
+
+    async def disconnect(self):
+        pass
+
+    async def get_entity(self, peer):
+        for field in ("user_id", "channel_id", "chat_id"):
+            if hasattr(peer, field):
+                return self.entities[getattr(peer, field)]
+        raise AssertionError(f"unresolved text reached Telethon: {peer!r}")
+
+    async def get_input_entity(self, entity):
+        from telethon import utils
+        return utils.get_input_peer(entity)
+
+    async def __call__(self, request):
+        # Same preparation as the real client: a wrongly typed argument fails here.
+        from telethon import utils
+        await request.resolve(self, utils)
+        bytes(request)
+        self.requests.append(request)
+        answer = self.answers[type(request).__name__]
+        if isinstance(answer, list):  # the last one repeats
+            answer = answer.pop(0) if len(answer) > 1 else answer[0]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    def sent(self, name):
+        return [r for r in self.requests if type(r).__name__ == name]
+
+
+class RpcTestCase(StateDirTestCase):
+    def setUp(self):
+        super().setUp()
+        self.orig_cache, self.orig_make = tc._CACHE, tc.make_client
+        tc._CACHE = Cache(self.outside / "cache.json")
+        self.orig_delays = getattr(tc, "_READ_BACK_DELAYS", None)
+        tc._READ_BACK_DELAYS = (0, 0, 0)
+
+    def tearDown(self):
+        tc._CACHE, tc.make_client = self.orig_cache, self.orig_make
+        tc._READ_BACK_DELAYS = self.orig_delays
+        super().tearDown()
+
+    def cli(self, client, *argv):
+        tc.make_client = lambda: client
+        args = tc.build_parser().parse_args(list(argv))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            run(args.func(args))
+        return json.loads(out.getvalue())
+
+
+def _admin(user_id, can_edit=True, rank=None, **rights):
+    from telethon.tl import types
+    return SimpleNamespace(participant=types.ChannelParticipantAdmin(
+        user_id=user_id, promoted_by=7, date=None, can_edit=can_edit, rank=rank,
+        admin_rights=types.ChatAdminRights(**rights)))
+
+
+def _member(user_id):
+    from telethon.tl import types
+    return SimpleNamespace(participant=types.ChannelParticipant(user_id=user_id, date=None))
+
+
+CHANNEL = "-1000000000050"
+
+
+class TestPromoteAndDemote(RpcTestCase):
+    def client(self, *participants, edit=None):
+        return RpcClient({50: _channel(), 9: _user(9, "Bot", bot=True)},
+                         {"GetParticipantRequest": list(participants), "EditAdminRequest": edit})
+
+    def test_promote_sends_exactly_the_named_rights_and_reports_the_difference(self):
+        c = self.client(_member(9), _admin(9, post_messages=True, ban_users=True))
+        out = self.cli(c, "promote", CHANNEL, "9", "--rights", "post,delete")
+        (request,) = c.sent("EditAdminRequest")
+        self.assertEqual(tc._flags_on(request.admin_rights), ["delete_messages", "post_messages"])
+        self.assertEqual(out["not_granted"], ["delete_messages"])
+        self.assertEqual(out["added_by_telegram"], ["ban_users"])
+        self.assertFalse(out["ok"])
+
+    def test_promote_keeps_the_current_title(self):
+        c = self.client(_admin(9, rank="Helper", post_messages=True),
+                        _admin(9, rank="Helper", pin_messages=True))
+        self.assertTrue(self.cli(c, "promote", CHANNEL, "9", "--rights", "pin")["ok"])
+        self.assertEqual(c.sent("EditAdminRequest")[0].rank, "Helper")
+
+    def test_add_admins_needs_its_own_flag(self):
+        c = self.client(_member(9), _admin(9, add_admins=True))
+        with self.assertRaisesRegex(ValueError, "allow-add-admins"):
+            self.cli(c, "promote", CHANNEL, "9", "--rights", "add_admins")
+        self.assertEqual(c.requests, [])
+        self.assertTrue(self.cli(c, "promote", CHANNEL, "9", "--rights", "add_admins",
+                                 "--allow-add-admins")["ok"])
+
+    def test_unknown_right_is_refused_before_connecting(self):
+        c = self.client()
+        with self.assertRaisesRegex(ValueError, "unknown rights: everything"):
+            self.cli(c, "promote", CHANNEL, "9", "--rights", "everything")
+        self.assertEqual(c.requests, [])
+
+    def test_refusal_names_who_promoted_an_uneditable_admin(self):
+        from telethon.errors import ChatAdminRequiredError
+        c = self.client(_admin(9, can_edit=False), edit=ChatAdminRequiredError(None))
+        with self.assertRaisesRegex(PermissionError, "promoted by 7"):
+            self.cli(c, "promote", CHANNEL, "9", "--rights", "post")
+
+    def test_other_errors_keep_their_type_for_an_uneditable_admin(self):
+        from telethon.errors import FloodWaitError, RightForbiddenError
+        for error in (FloodWaitError(None, capture=30), RightForbiddenError(None)):
+            c = self.client(_admin(9, can_edit=False), edit=error)
+            with self.assertRaises(type(error)):
+                self.cli(c, "promote", CHANNEL, "9", "--rights", "post")
+
+    def test_last_stays_on_the_chat_not_the_user(self):
+        c = self.client(_member(9), _admin(9, post_messages=True))
+        self.cli(c, "promote", CHANNEL, "9", "--rights", "post")
+        self.assertEqual(tc._CACHE.resolve("last")["id"], CHANNEL)
+
+    def test_read_back_waits_for_telegram_to_catch_up(self):
+        # Seen live: the first reads after a change still show the old state.
+        old = _admin(9, post_messages=True, edit_messages=True)
+        c = self.client(old, old, _admin(9, post_messages=True, ban_users=True))
+        out = self.cli(c, "promote", CHANNEL, "9", "--rights", "post")
+        self.assertEqual((out["ok"], out["added_by_telegram"]), (True, ["ban_users"]))
+        c = self.client(old, old, _member(9))
+        out = self.cli(c, "demote", CHANNEL, "9")
+        self.assertEqual((out["ok"], out["after"]["role"]), (True, "member"))
+
+    def test_state_that_never_arrives_is_not_ok(self):
+        out = self.cli(self.client(_admin(9, post_messages=True)), "demote", CHANNEL, "9")
+        self.assertFalse(out["ok"])
+        self.assertIn("unconfirmed", out["after"])
+
+    def test_demote_does_not_trust_a_single_stale_not_an_admin(self):
+        c = self.client(_member(9), _admin(9, post_messages=True), _member(9))
+        self.assertTrue(self.cli(c, "demote", CHANNEL, "9")["changed"])
+
+    def test_title_is_refused_where_telegram_drops_it(self):
+        c = RpcClient({50: _channel(megagroup=False, broadcast=True), 9: _user(9, "Bot")},
+                      {"GetParticipantRequest": _member(9), "EditAdminRequest": None})
+        with self.assertRaisesRegex(ValueError, "title"):
+            self.cli(c, "promote", CHANNEL, "9", "--rights", "post", "--title", "X")
+        self.assertEqual(c.sent("EditAdminRequest"), [])
+
+    def test_failed_read_back_is_not_reported_as_a_failed_change(self):
+        c = self.client(_member(9), ConnectionError("gone"))  # repeats
+        out = self.cli(c, "promote", CHANNEL, "9", "--rights", "post")
+        self.assertIn("the change was made", out["after"]["error"])
+
+    def test_demote_clears_all_rights_and_skips_non_admins(self):
+        c = self.client(_admin(9, post_messages=True), _member(9))
+        out = self.cli(c, "demote", CHANNEL, "9")
+        self.assertEqual(tc._flags_on(c.sent("EditAdminRequest")[0].admin_rights), [])
+        self.assertTrue(out["ok"] and out["changed"])
+        c = self.client(_member(9))
+        self.assertFalse(self.cli(c, "demote", CHANNEL, "9")["changed"])
+        self.assertEqual(c.sent("EditAdminRequest"), [])
+
+    def test_ambiguous_or_unknown_names_change_nothing(self):
+        for id_ in ("111", "666"):
+            tc._CACHE.entries[id_] = {"id": id_, "name": f"Alice {id_}", "type": "user", "aliases": [],
+                                      "last_used_at": None, "first_seen_at": "2026-04-01T10:00:00+00:00"}
+        for command in (["promote", CHANNEL, "alice", "--rights", "post"], ["demote", CHANNEL, "alice"],
+                        ["add", CHANNEL, "alice"], ["rights", CHANNEL, "alice"]):
+            c = self.client()
+            with self.assertRaises(AmbiguousMatchError):
+                self.cli(c, *command)
+            with self.assertRaises(LookupError):
+                self.cli(c, *[p.replace("alice", "marco") for p in command])
+            self.assertEqual(c.requests, [])
+
+    def test_basic_group_needs_the_explicit_all_or_nothing_flag(self):
+        from telethon.tl import types
+        def full(kind):
+            return SimpleNamespace(users=[_user(9, "Bot")], full_chat=SimpleNamespace(
+                participants=types.ChatParticipants(60, [kind(9, 7, None)], 1)))
+        c = RpcClient({60: _basic_group(), 9: _user(9, "Bot")},
+                      {"GetFullChatRequest": [full(types.ChatParticipant), full(types.ChatParticipantAdmin)],
+                       "EditChatAdminRequest": True})
+        with self.assertRaisesRegex(ValueError, "basic group"):
+            self.cli(c, "promote", "-60", "9", "--rights", "post")
+        self.assertEqual(c.requests, [])
+        self.assertTrue(self.cli(c, "promote", "-60", "9", "--basic-admin")["ok"])
+
+
+class TestAdminsAndRights(RpcTestCase):
+    def test_admins_marks_owner_bots_and_self(self):
+        from telethon.tl import types
+        owner, bot = _user(7, "Me", is_self=True), _user(9, "Bot", bot=True)
+        owner.participant = types.ChannelParticipantCreator(7, types.ChatAdminRights(add_admins=True))
+        bot.participant = _admin(9, ban_users=True).participant
+        c = RpcClient({50: _channel()}, {})
+
+        async def iter_participants(chat, filter):
+            for user in (bot, owner):
+                yield user
+        c.iter_participants = iter_participants
+        first, second = self.cli(c, "admins", CHANNEL)["admins"]
+        self.assertEqual((first["role"], first["is_self"]), ("owner", True))
+        self.assertEqual((second["is_bot"], second["rights"]), (True, ["ban_users"]))
+
+    def test_admins_of_a_basic_group_leaves_members_out(self):
+        from telethon.tl import types
+        full = SimpleNamespace(users=[_user(7, "Me"), _user(9, "Bot")], full_chat=SimpleNamespace(
+            participants=types.ChatParticipants(60, [types.ChatParticipantCreator(7),
+                                                     types.ChatParticipant(9, 7, None)], 1)))
+        c = RpcClient({60: _basic_group()}, {"GetFullChatRequest": full})
+        self.assertEqual([a["id"] for a in self.cli(c, "admins", "-60")["admins"]], [7])
+
+    def test_rights_joins_default_and_personal_restrictions(self):
+        from telethon.tl import types
+        chat = _channel(default_banned_rights=types.ChatBannedRights(None, pin_messages=True))
+        restricted = SimpleNamespace(participant=types.ChannelParticipantBanned(
+            types.PeerUser(9), 7, None, types.ChatBannedRights(None, send_media=True)))
+        c = RpcClient({50: chat, 9: _user(9, "X")}, {"GetParticipantRequest": restricted})
+        out = self.cli(c, "rights", CHANNEL, "9")
+        self.assertEqual((out["role"], out["denied"]), ("restricted", ["pin_messages", "send_media"]))
+
+    def test_rights_of_someone_not_in_the_chat(self):
+        from telethon.errors import UserNotParticipantError
+        c = RpcClient({50: _channel(), 9: _user(9, "X")},
+                      {"GetParticipantRequest": UserNotParticipantError(None)})
+        self.assertFalse(self.cli(c, "rights", CHANNEL, "9")["in_chat"])
+
+
+class TestGroupThatBecameASupergroup(RpcTestCase):
+    """Converting a basic group gives it a new ID; the old one stays readable and
+    keeps its name, so the cache ends up with two chats called the same."""
+
+    def setUp(self):
+        super().setUp()
+        from telethon.tl import types
+        self.old = _basic_group()
+        self.old.title = "Team"  # both sides carry the same title
+        self.old.migrated_to = types.InputChannel(50, 1)
+        self.entry("-60", "group", aliases=["crew"], last_used_at="2026-05-01T10:00:00+00:00")
+
+    def entry(self, id_, type_, name="Team", **kw):
+        tc._CACHE.entries[id_] = {"id": id_, "name": name, "type": type_, "aliases": [], "last_used_at": None,
+                                  "first_seen_at": "2026-04-01T10:00:00+00:00", **kw}
+
+    def client(self):
+        c = RpcClient({60: self.old, 50: _channel()},
+                      {"GetChatsRequest": SimpleNamespace(chats=[self.old]), "GetParticipantRequest": []})
+        c.messages = []
+
+        async def send_message(**kw):
+            c.messages.append(kw["entity"].id)
+
+        async def get_messages(**kw):
+            c.messages.append(kw["entity"].id)
+            return []
+        c.send_message, c.get_messages = send_message, get_messages
+        return c
+
+    def send(self, client, chat):
+        orig, tc.serialize_message = tc.serialize_message, lambda m: {}
+        try:
+            return self.cli(client, "send", chat, "--text", "hi")
+        finally:
+            tc.serialize_message = orig
+
+    def test_duplicate_name_resolves_to_the_supergroup_and_merges_the_entries(self):
+        self.entry(CHANNEL, "channel")
+        c = self.client()
+        self.send(c, "Team")
+        self.assertEqual(c.messages, [50])
+        self.assertEqual(list(tc._CACHE.entries), [CHANNEL])
+        entry = tc._CACHE.entries[CHANNEL]
+        self.assertEqual((entry["aliases"], entry["migrated_from"]), (["crew"], "-60"))
+
+    def test_alias_of_the_old_group_follows(self):
+        c = self.client()
+        self.send(c, "crew")
+        self.assertEqual(c.messages, [50])
+        self.assertEqual(tc._CACHE.resolve("crew")["id"], CHANNEL)
+
+    def test_old_id_is_refused_for_outbound_because_message_ids_differ(self):
+        c = self.client()
+        with self.assertRaisesRegex(ValueError, CHANNEL):
+            self.send(c, "-60")
+        self.assertEqual(c.messages, [])
+
+    def test_old_id_still_reads_the_old_history_without_coming_back_to_the_cache(self):
+        c = self.client()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.cli(c, "messages", "-60")
+        self.assertEqual(c.messages, [60])
+        self.assertIn(CHANNEL, err.getvalue())
+        self.assertNotIn("-60", tc._CACHE.entries)
+
+    def test_message_ids_from_before_the_conversion_are_not_reused(self):
+        # The agent read message 5 of the old group; the supergroup has another 5.
+        other = {"id": "-1000000000051", "name": "Else", "type": "channel", "aliases": [],
+                 "last_used_at": None, "first_seen_at": "2026-04-01T10:00:00+00:00"}
+        for duplicate in (False, True):
+            for command in (["delete", "Team", "--message-ids", "5"], ["edit", "Team", "--message-id", "5", "--text", "x"],
+                            ["reply", "Team", "--message-id", "5", "--text", "x"],
+                            ["react", "Team", "--message-id", "5", "--emoji", "x"], ["click", "Team", "--message-id", "5"],
+                            ["buttons", "Team", "--message-id", "5"], ["download", "Team", "--message-id", "5"],
+                            ["forward", "Team", "Else", "--message-id", "5"]):
+                tc._CACHE.entries = {"-1000000000051": dict(other)}
+                self.entry("-60", "group")
+                if duplicate:
+                    self.entry(CHANNEL, "channel")
+                with self.subTest(command=command[0], duplicate=duplicate):
+                    # Any other use of the client would raise something else.
+                    with self.assertRaisesRegex(ValueError, "read the messages again"):
+                        self.cli(self.client(), *command)
+                    # Refused once: the name now means the supergroup.
+                    self.assertEqual(tc._CACHE.resolve("Team")["id"], CHANNEL)
+
+    def test_admin_commands_name_the_new_id(self):
+        for command in (["admins", "-60"], ["rights", "-60", "9"], ["participants", "-60"]):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), self.assertRaisesRegex(ValueError, CHANNEL):
+                self.cli(self.client(), *command)
+            self.assertEqual(err.getvalue(), "")  # main() prints the error; nothing may precede it
+
+    def test_dialogs_lists_the_group_once(self):
+        c = self.client()
+
+        async def get_dialogs(limit):
+            return [SimpleNamespace(entity=e, id=i, name="Team", unread_count=0, date=None, pinned=False)
+                    for e, i in ((self.old, -60), (_channel(), int(CHANNEL)))]
+        c.get_dialogs = get_dialogs
+        (only,) = self.cli(c, "dialogs")
+        self.assertEqual((only["id"], only["migrated_from"]), (int(CHANNEL), -60))
+        self.assertEqual(list(tc._CACHE.entries), [CHANNEL])
+
+    def test_different_chats_with_the_same_name_stay_ambiguous(self):
+        # Control arm: only Telegram's own pointer merges two entries.
+        self.old.migrated_to = None
+        self.entry(CHANNEL, "channel")
+        c = self.client()
+        with self.assertRaises(AmbiguousMatchError):
+            self.send(c, "Team")
+        self.assertEqual((c.messages, len(tc._CACHE.entries)), ([], 2))
+
+
+class TestCreate(RpcTestCase):
+    def test_each_type_uses_the_matching_request(self):
+        for kind, chat, name in (("channel", _channel(megagroup=False), "CreateChannelRequest"),
+                                 ("supergroup", _channel(), "CreateChannelRequest"),
+                                 ("group", _basic_group(), "CreateChatRequest")):
+            updates = SimpleNamespace(chats=[chat])
+            c = RpcClient({}, {"CreateChannelRequest": updates,
+                               "CreateChatRequest": SimpleNamespace(updates=updates, missing_invitees=[])})
+            out = self.cli(c, "create", "Team", "--type", kind)
+            (request,) = c.sent(name)
+            self.assertEqual(getattr(request, "megagroup", None), kind == "supergroup" or None)
+            self.assertIn(str(out["chat"]["id"]), tc._CACHE.entries)
+
+
+class TestAdd(RpcTestCase):
+    def client(self, invite):
+        from telethon.errors import UserNotParticipantError
+        return RpcClient({50: _channel(), 9: _user(9, "X")}, {
+            "GetParticipantRequest": [UserNotParticipantError(None), _member(9)],
+            "InviteToChannelRequest": invite})
+
+    def test_privacy_refusal_inside_a_successful_answer_is_a_failure(self):
+        from telethon.tl import types
+        out = self.cli(self.client(SimpleNamespace(missing_invitees=[types.MissingInvitee(9)])),
+                       "add", CHANNEL, "9")
+        self.assertEqual((out["ok"], out["changed"]), (False, False))
+
+    def test_added_member_is_read_back(self):
+        out = self.cli(self.client(SimpleNamespace(missing_invitees=[])), "add", CHANNEL, "9")
+        self.assertTrue(out["ok"] and out["changed"] and out["after"]["in_chat"])
+
+    def test_bot_in_a_channel_points_to_promote(self):
+        from telethon.errors import UserBotError
+        with self.assertRaisesRegex(ValueError, "promote"):
+            self.cli(self.client(UserBotError(None)), "add", CHANNEL, "9")
+
+
+class TestFolders(RpcTestCase):
+    def folder(self, **kw):
+        from telethon.tl import types
+        kw = {"pinned_peers": [], "include_peers": [types.InputPeerUser(9, 1)], "exclude_peers": [],
+              "groups": True, "emoticon": "X", **kw}
+        return types.DialogFilter(id=3, title=types.TextWithEntities("Work", []), **kw)
+
+    def client(self, *folders):
+        from telethon.tl import types
+        return RpcClient({50: _channel(), 9: _user(9, "X")}, {
+            "GetDialogFiltersRequest": types.messages.DialogFilters([types.DialogFilterDefault(), *folders]),
+            "UpdateDialogFilterRequest": True})
+
+    def test_add_keeps_everything_else_in_the_folder(self):
+        c = self.client(self.folder())
+        out = self.cli(c, "folder-add", "work", CHANNEL, "9")
+        (request,) = c.sent("UpdateDialogFilterRequest")
+        self.assertEqual((request.id, request.filter.groups, request.filter.emoticon), (3, True, "X"))
+        self.assertEqual(len(request.filter.include_peers), 2)
+        self.assertEqual(out["added"], [int(CHANNEL)])
+
+    def test_missing_folder_needs_create(self):
+        c = self.client(self.folder())
+        with self.assertRaisesRegex(LookupError, "--create"):
+            self.cli(c, "folder-add", "New", CHANNEL)
+        self.assertEqual(c.sent("UpdateDialogFilterRequest"), [])
+        self.cli(c, "folder-add", "New", CHANNEL, "--create")
+        self.assertEqual(c.sent("UpdateDialogFilterRequest")[0].filter.title.text, "New")
+
+    def test_remove_never_sends_the_request_that_deletes_the_folder(self):
+        c = self.client(self.folder())
+        out = self.cli(c, "folder-remove", "3", "9", CHANNEL)
+        self.assertIsNotNone(c.sent("UpdateDialogFilterRequest")[0].filter)
+        self.assertEqual((out["removed"], out["not_listed"]), ([9], [int(CHANNEL)]))
+
+
+def _message(id_=5):
+    return SimpleNamespace(id=id_, date=None, sender_id=7, raw_text="hi", reply_to=None, media=None, forward=None,
+                           reactions=None, views=None, edit_date=None, reply_markup=None)
+
+
+class AccountClient(RpcClient):
+    """RpcClient plus the TelegramClient helpers these commands use."""
+
+    def __init__(self, entities=None, answers=None):
+        super().__init__({50: _channel(), 60: _basic_group(), 9: _user(9, "Bot", bot=True),
+                          **(entities or {})}, answers or {})
+        self.calls, self.waiting = [], []
+
+    async def send_read_acknowledge(self, *args, **kwargs):
+        from telethon import TelegramClient
+        return await TelegramClient.send_read_acknowledge(self, *args, **kwargs)
+
+    async def _get_input_dialog(self, dialog):
+        from telethon import TelegramClient
+        return await TelegramClient._get_input_dialog(self, dialog)
+
+    async def _get_input_notify(self, notify):
+        from telethon import TelegramClient
+        return await TelegramClient._get_input_notify(self, notify)
+
+    async def upload_file(self, path):
+        from telethon.tl import types
+        self.calls.append(("upload_file", path))
+        return types.InputFile(1, 1, "p.jpg", "")
+
+    async def send_file(self, chat, media, **kwargs):
+        if not isinstance(media, str):
+            bytes(media)  # a wrongly typed poll or location fails here
+        self.calls.append(("send_file", media, kwargs))
+        return _message()
+
+    async def send_message(self, *args, **kwargs):
+        self.calls.append(("send_message", args, kwargs))
+        return _message()
+
+    async def forward_messages(self, *args, **kwargs):
+        self.calls.append(("forward_messages", args, kwargs))
+        return _message()
+
+    async def get_messages(self, *args, **kwargs):
+        return self.waiting
+
+    async def download_profile_photo(self, entity, file):
+        self.calls.append(("download_profile_photo", file))
+        return file
+
+
+GROUP, BOT = "-60", "9"
+
+
+class AccountTestCase(RpcTestCase):
+    def names(self, client):
+        return [type(r).__name__ for r in client.requests]
+
+    def refused(self, *argv, error=ValueError, client=None):
+        client = client or AccountClient()
+        with self.assertRaises(error) as caught:
+            self.cli(client, *argv)
+        self.assertEqual([n for n in self.names(client) if not n.startswith("Get")], [])
+        self.assertEqual(client.calls, [])
+        return str(caught.exception)
+
+
+class TestNewCommandsNeverGuess(AccountTestCase):
+    """None of them may hand Telethon a bare word: it would find a stranger."""
+
+    COMMANDS = """
+        join X|leave X|kick X 9|ban X 9|unban X 9|restrict X 9 --deny media|chat-edit X --title T
+        to-supergroup X --confirm|invite-link X|invite-revoke X t.me/+abc|mark-read X|pin X --message-id 1
+        unpin X --all|mute X|unmute X|archive X|unarchive X|scheduled-delete X --message-ids 1
+        send-location X --lat 1 --lon 1|send-contact X --phone +1 --first-name A
+        poll X --question Q --option a --option b|start-bot X|start-bot 9 --chat X --param p
+        kick -60 X|ban -1000000000050 X|unban -1000000000050 X|restrict -1000000000050 X --deny media
+        block X|unblock X|contact-add X --first-name A|contact-remove X"""
+
+    def test_unknown_name_is_refused(self):
+        for line in self.COMMANDS.replace("\n", "|").split("|"):
+            if line.strip():
+                with self.subTest(line.strip()):
+                    self.refused(*("marco" if w == "X" else w for w in line.split()), error=LookupError)
+
+    def test_every_writing_command_is_covered_here(self):
+        """A new command has to be listed above or named here as safe to guess."""
+        before = {"dialogs", "topics", "messages", "send", "reply", "forward", "edit", "delete", "react", "info",
+                  "participants", "download", "upload", "pinned", "search-global", "buttons", "click", "cache-list",
+                  "cache-remove", "cache-clear", "alias-add", "alias-remove", "alias-list", "admins", "rights",
+                  "create", "promote", "demote", "add", "folders", "folder-add", "folder-remove", "login"}
+        no_recipient_or_read_only = {"scheduled", "contacts", "profile", "download-photo"}
+        listed = {part.split()[0] for part in self.COMMANDS.replace("\n", "|").split("|") if part.strip()}
+        parser = tc.build_parser()
+        commands = set(next(a for a in parser._actions if a.dest == "command").choices)
+        self.assertEqual(commands - before - no_recipient_or_read_only, listed)
+
+
+class TestJoinAndLeave(AccountTestCase):
+    def joined(self):
+        from telethon.tl import types
+        return types.messages.ChatInviteJoinResultOk(types.Updates([], [], [_channel()], None, 0))
+
+    def test_public_chat_and_invite_link(self):
+        c = AccountClient(answers={"JoinChannelRequest": self.joined(), "ImportChatInviteRequest": self.joined()})
+        self.assertTrue(self.cli(c, "join", CHANNEL)["joined"])
+        self.assertTrue(self.cli(c, "join", "https://t.me/+AbC")["joined"])
+        self.assertEqual(c.sent("ImportChatInviteRequest")[0].hash, "AbC")
+
+    def test_public_chat_error_is_not_read_as_an_invite_link(self):
+        from telethon.errors import UserAlreadyParticipantError
+        c = AccountClient(answers={"JoinChannelRequest": UserAlreadyParticipantError(None)})
+        with self.assertRaises(UserAlreadyParticipantError):
+            self.cli(c, "join", CHANNEL)
+
+    def test_cached_name_works(self):
+        tc._CACHE.upsert_from_listing({"id": CHANNEL, "name": "Team", "type": "channel"})
+        c = AccountClient(answers={"JoinChannelRequest": self.joined()})
+        self.assertTrue(self.cli(c, "join", "Team")["joined"])
+
+    def test_a_check_by_a_bot_is_not_joined(self):
+        from telethon.tl import types
+        check = types.messages.ChatInviteJoinResultWebView(bot_id=9, query_id=1, users=[_user(9, "Guard", bot=True)])
+        c = AccountClient(answers={"JoinChannelRequest": check, "ImportChatInviteRequest": check})
+        for chat in (CHANNEL, "t.me/+AbC"):
+            out = self.cli(c, "join", chat)
+            self.assertEqual((out["ok"], out["joined"], out["verify_with"]["id"]), (False, False, 9))
+
+    def test_already_a_member(self):
+        from telethon.errors import UserAlreadyParticipantError
+        c = AccountClient(answers={"ImportChatInviteRequest": UserAlreadyParticipantError(None),
+                                   "CheckChatInviteRequest": SimpleNamespace(chat=_channel())})
+        self.assertEqual(self.cli(c, "join", "t.me/+AbC")["chat"]["id"], int(CHANNEL))
+
+    def test_waiting_for_approval_is_not_joined(self):
+        from telethon.errors import InviteRequestSentError
+        c = AccountClient(answers={"ImportChatInviteRequest": InviteRequestSentError(None)})
+        self.assertEqual(self.cli(c, "join", "t.me/+AbC"), {"ok": True, "joined": False, "pending": True})
+
+    def test_leave_uses_the_right_request_and_refuses_the_owner(self):
+        c = AccountClient(answers={"LeaveChannelRequest": None, "DeleteChatUserRequest": None})
+        self.cli(c, "leave", CHANNEL)
+        self.cli(c, "leave", GROUP)
+        self.assertEqual(self.names(c), ["LeaveChannelRequest", "DeleteChatUserRequest"])
+        self.refused("leave", CHANNEL, client=AccountClient({50: _channel(creator=True)}))
+
+
+class TestModeration(AccountTestCase):
+    def banned(self, left=True, **rights):
+        from telethon.tl import types
+        return SimpleNamespace(participant=types.ChannelParticipantBanned(
+            peer=types.PeerUser(9), kicked_by=7, date=None, left=left,
+            banned_rights=types.ChatBannedRights(None, **rights)))
+
+    def client(self, *states, **kw):
+        from telethon.errors import UserNotParticipantError
+        states = [UserNotParticipantError(None) if s is None else s for s in states]
+        return AccountClient(answers={"GetParticipantRequest": states, "EditBannedRequest": None, **kw})
+
+    def test_kick_bans_then_lifts_the_ban(self):
+        c = self.client(_member(9), None)
+        self.assertTrue(self.cli(c, "kick", CHANNEL, BOT)["ok"])
+        self.assertEqual([bool(r.banned_rights.view_messages) for r in c.sent("EditBannedRequest")], [True, False])
+
+    def test_kick_says_so_when_the_ban_could_not_be_lifted(self):
+        c = self.client(_member(9), EditBannedRequest=[None, OSError("network")])
+        with self.assertRaisesRegex(RuntimeError, "still banned.*unban"):
+            self.cli(c, "kick", CHANNEL, BOT)
+
+    def test_kick_of_someone_not_there_changes_nothing(self):
+        c = self.client(None)
+        self.assertFalse(self.cli(c, "kick", CHANNEL, BOT)["changed"])
+        self.assertEqual(c.sent("EditBannedRequest"), [])
+
+    def test_ban_restrict_unban(self):
+        c = self.client(_member(9), self.banned(view_messages=True))
+        self.assertEqual(self.cli(c, "ban", CHANNEL, BOT, "--hours", "2")["after"]["role"], "banned")
+        self.assertIsNotNone(c.sent("EditBannedRequest")[0].banned_rights.until_date)
+        c = self.client(_member(9), self.banned(left=False, send_media=True, embed_links=True))
+        self.assertTrue(self.cli(c, "restrict", CHANNEL, BOT, "--deny", "media,links")["ok"])
+        c = self.client(self.banned(view_messages=True), None)
+        self.assertTrue(self.cli(c, "unban", CHANNEL, BOT)["changed"])
+
+    def test_refusals(self):
+        me = {9: _user(9, "Me", is_self=True)}
+        admin = self.client(_admin(9, ban_users=True))
+        self.assertIn("demote", self.refused("ban", CHANNEL, BOT, client=admin))
+        self.assertIn("leave", self.refused("kick", CHANNEL, BOT, client=AccountClient(me)))
+        self.refused("ban", CHANNEL, BOT, "--hours", "0")
+        self.refused("restrict", CHANNEL, BOT, "--deny", "view_messages")
+        self.assertIn("unknown rights: typo", self.refused("restrict", CHANNEL, BOT, "--deny", "typo"))
+
+
+class TestChatSettings(AccountTestCase):
+    def test_each_setting_uses_the_request_for_the_kind_of_chat(self):
+        picture = self.outside / "p.jpg"
+        picture.write_bytes(b"x")
+        answers = dict.fromkeys(["EditTitleRequest", "EditChatTitleRequest", "EditChatAboutRequest", "EditPhotoRequest",
+                                 "EditChatPhotoRequest", "UpdateUsernameRequest"])
+        options = ["--title", "New", "--about", "", "--photo", str(picture)]
+        c = AccountClient(answers=answers)
+        self.assertEqual(self.cli(c, "chat-edit", CHANNEL, *options, "--username", "@abcde")["changed"],
+                         ["title", "about", "photo", "username"])
+        self.assertEqual(c.sent("UpdateUsernameRequest")[0].username, "abcde")
+        self.assertEqual(tc._CACHE.entries[CHANNEL]["name"], "New")
+        c = AccountClient(answers=answers)
+        self.cli(c, "chat-edit", GROUP, *options)
+        self.assertEqual(self.names(c), ["EditChatTitleRequest", "EditChatAboutRequest", "EditChatPhotoRequest"])
+        c = AccountClient(answers=answers)
+        self.cli(c, "chat-edit", CHANNEL, "--private")
+        self.assertEqual(c.sent("UpdateUsernameRequest")[0].username, "")
+
+    def test_a_failure_halfway_names_what_was_changed(self):
+        from telethon.errors import UsernameOccupiedError
+        c = AccountClient(answers={"EditTitleRequest": None, "UpdateUsernameRequest": UsernameOccupiedError(None)})
+        with self.assertRaisesRegex(RuntimeError, "title changed, then username failed"):
+            self.cli(c, "chat-edit", CHANNEL, "--title", "New", "--username", "abcde")
+
+    def test_unchanged_is_not_an_error(self):
+        from telethon.errors import ChatNotModifiedError
+        c = AccountClient(answers={"EditTitleRequest": ChatNotModifiedError(None)})
+        self.assertEqual(self.cli(c, "chat-edit", CHANNEL, "--title", "Team")["changed"], [])
+
+    def test_secrets_are_not_uploaded_as_a_picture(self):
+        tc.SESSION_FILE.write_bytes(b"x")
+        self.refused("chat-edit", CHANNEL, "--photo", str(tc.SESSION_FILE), error=Exception)
+        self.refused("profile", "--photo", str(tc.SESSION_FILE), error=Exception)
+
+    def test_to_supergroup_needs_confirm_and_merges_the_cache(self):
+        self.refused("to-supergroup", GROUP)
+        self.refused("to-supergroup", CHANNEL, "--confirm")
+        tc._CACHE.upsert_from_listing({"id": GROUP, "name": "Small", "type": "group"})
+        c = AccountClient(answers={"MigrateChatRequest": SimpleNamespace(chats=[_basic_group(), _channel()])})
+        self.assertEqual(self.cli(c, "to-supergroup", GROUP, "--confirm")["chat"]["id"], int(CHANNEL))
+        self.assertEqual(list(tc._CACHE.entries), [CHANNEL])
+        c = AccountClient(answers={"MigrateChatRequest": SimpleNamespace(chats=[])})
+        with self.assertRaisesRegex(RuntimeError, "was converted"):
+            self.cli(c, "to-supergroup", GROUP, "--confirm")
+
+    def test_invite_links(self):
+        from telethon.tl import types
+        invite = types.ChatInviteExported("https://t.me/+a", 7, None, revoked=True)
+        full = SimpleNamespace(full_chat=SimpleNamespace(exported_invite=invite))
+        c = AccountClient(answers={"GetFullChannelRequest": full, "GetFullChatRequest": full,
+                                   "ExportChatInviteRequest": invite,
+                                   "EditExportedChatInviteRequest": SimpleNamespace(invite=invite)})
+        for chat in (CHANNEL, GROUP):
+            self.assertEqual(self.cli(c, "invite-link", chat)["link"], "https://t.me/+a")
+        self.assertTrue(self.cli(c, "invite-link", CHANNEL, "--new", "--hours", "1", "--max-uses", "2")["new"])
+        self.assertTrue(self.cli(c, "invite-revoke", CHANNEL, "https://t.me/+a")["ok"])
+        self.refused("invite-link", CHANNEL, "--hours", "1")
+        self.refused("invite-link", CHANNEL, "--new", "--max-uses", "2", "--approval")
+
+
+class TestOwnViewOfAChat(AccountTestCase):
+    def test_mark_read(self):
+        c = AccountClient(answers={"ReadHistoryRequest": True, "GetPeerDialogsRequest": SimpleNamespace(
+            dialogs=[SimpleNamespace(unread_count=3)])})
+        self.assertEqual(self.cli(c, "mark-read", CHANNEL, "--max-id", "8")["unread_count"], 3)
+        self.cli(c, "mark-read", BOT)
+        self.assertEqual([r.max_id for r in c.sent("ReadHistoryRequest")], [8, 0])
+        self.refused("mark-read", CHANNEL, "--max-id", "0")
+
+    def test_pin_and_unpin(self):
+        c = AccountClient(answers={"UpdatePinnedMessageRequest": None, "UnpinAllMessagesRequest": None})
+        self.cli(c, "pin", CHANNEL, "--message-id", "4")
+        self.cli(c, "unpin", CHANNEL, "--message-id", "4")
+        self.cli(c, "unpin", CHANNEL, "--all")
+        pin, unpin = c.sent("UpdatePinnedMessageRequest")
+        self.assertEqual((pin.silent, bool(pin.unpin), unpin.unpin), (True, False, True))
+        self.assertEqual(len(c.sent("UnpinAllMessagesRequest")), 1)
+
+    def test_pin_zero_does_not_unpin_everything(self):
+        self.refused("pin", CHANNEL, "--message-id", "0")
+        self.refused("unpin", CHANNEL, "--message-id", "0")
+        self.refused("unpin", CHANNEL)
+
+    def test_mute_and_unmute(self):
+        from datetime import datetime, timedelta, timezone
+        later = datetime.now(timezone.utc) + timedelta(days=1)
+        c = AccountClient(answers={"UpdateNotifySettingsRequest": True, "GetNotifySettingsRequest": [
+            SimpleNamespace(mute_until=later), SimpleNamespace(mute_until=None)]})
+        self.assertTrue(self.cli(c, "mute", CHANNEL)["muted"])
+        self.assertEqual(self.cli(c, "unmute", CHANNEL)["ok"], True)
+        self.assertEqual([r.settings.mute_until for r in c.sent("UpdateNotifySettingsRequest")], [2**31 - 1, 0])
+
+    def test_archive(self):
+        c = AccountClient(answers={"EditPeerFoldersRequest": None})
+        self.cli(c, "archive", CHANNEL)
+        self.cli(c, "unarchive", CHANNEL)
+        self.assertEqual([r.folder_peers[0].folder_id for r in c.sent("EditPeerFoldersRequest")], [1, 0])
+
+
+class TestScheduledMessages(AccountTestCase):
+    def later(self):
+        from datetime import datetime, timedelta
+        return (datetime.now() + timedelta(hours=1)).isoformat(timespec="minutes")
+
+    def test_senders_pass_the_time_on_and_hide_the_ordinary_id(self):
+        path = self.outside / "f.txt"
+        path.write_text("x")
+        for argv in (["send", CHANNEL, "--text", "x"], ["reply", CHANNEL, "--message-id", "1", "--text", "x"],
+                     ["forward", GROUP, CHANNEL, "--message-id", "1"], ["upload", CHANNEL, "--file", str(path)]):
+            with self.subTest(argv[0]):
+                c = AccountClient()
+                out = self.cli(c, *argv, "--at", self.later())
+                self.assertIsNotNone(c.calls[0][-1]["schedule"].tzinfo)
+                self.assertEqual((out["scheduled_id"], "id" in out), (5, False))
+                self.assertEqual(self.cli(AccountClient(), *argv)["id"], 5)
+
+    def test_a_time_that_would_send_now_is_refused(self):
+        for at in ("2020-01-01T09:00", "tomorrow"):
+            self.refused("send", CHANNEL, "--text", "x", "--at", at)
+
+    def test_only_waiting_messages_are_cancelled(self):
+        c = AccountClient(answers={"DeleteScheduledMessagesRequest": None})
+        c.waiting = [_message(5)]
+        self.assertEqual(self.cli(c, "scheduled", CHANNEL)[0]["scheduled_id"], 5)
+        self.assertEqual(self.cli(c, "scheduled-delete", CHANNEL, "--message-ids", "5,6"),
+                         {"ok": False, "cancelled": [5], "not_scheduled": [6]})
+        self.assertEqual(c.sent("DeleteScheduledMessagesRequest")[0].id, [5])
+
+
+class TestSpecialContentAndBots(AccountTestCase):
+    def test_location_contact_and_poll_serialize(self):
+        c = AccountClient()
+        self.cli(c, "send-location", CHANNEL, "--lat", "41.9", "--lon", "-12.5")
+        self.cli(c, "send-contact", CHANNEL, "--phone", "+100", "--first-name", "A")
+        self.cli(c, "poll", CHANNEL, "--question", "Q", "--option", "a", "--option", "b", "--quiz", "2")
+        poll = c.calls[2][1]
+        self.assertEqual((poll.correct_answers, poll.poll.quiz), ([1], True))
+        self.assertEqual({type(a).__name__ for a in poll.poll.answers}, {"InputPollAnswer"})
+
+    def test_refusals(self):
+        poll = ["poll", CHANNEL, "--question", "Q", "--option", "a"]
+        for argv in (poll, [*poll, "--option", "a"], [*poll, "--option", "b", "--quiz", "3"],
+                     [*poll, "--option", "b", "--quiz", "0"], ["send-location", CHANNEL, "--lat", "91", "--lon", "0"],
+                     ["start-bot", BOT, "--chat", GROUP], ["start-bot", CHANNEL]):
+            with self.subTest(argv):
+                self.refused(*argv)
+
+    def test_start_bot(self):
+        c = AccountClient(answers={"StartBotRequest": None})
+        self.cli(c, "start-bot", BOT)
+        self.cli(c, "start-bot", BOT, "--param", "ref")
+        self.cli(c, "start-bot", BOT, "--param", "ref", "--chat", GROUP)
+        self.assertEqual(c.calls[0][1][1], "/start")
+        self.assertEqual([type(r.peer).__name__ for r in c.sent("StartBotRequest")], ["InputPeerUser", "InputPeerChat"])
+
+
+class TestPeopleAndProfile(AccountTestCase):
+    def test_block_and_unblock(self):
+        c = AccountClient(answers={"BlockRequest": True, "UnblockRequest": True})
+        self.assertTrue(self.cli(c, "block", BOT)["ok"] and self.cli(c, "unblock", BOT)["ok"])
+        self.refused("block", CHANNEL)
+
+    def test_contacts(self):
+        c = AccountClient(answers={"GetContactsRequest": SimpleNamespace(users=[
+            _user(9, "Zoe", phone="100"), _user(8, "Ann", phone="200")])})
+        self.assertEqual([u["name"] for u in self.cli(c, "contacts")], ["Ann", "Zoe"])
+        self.assertEqual([u["id"] for u in self.cli(c, "contacts", "--search", "ZO")], [9])
+
+    def test_a_contact_telegram_did_not_save_is_not_ok(self):
+        """Seen live: adding a bot succeeds without an error and saves nothing."""
+        c = AccountClient(answers={"AddContactRequest": SimpleNamespace(users=[_user(9, "Bot", bot=True)])})
+        self.assertFalse(self.cli(c, "contact-add", BOT, "--first-name", "Ann")["ok"])
+
+    def test_adding_a_contact_does_not_share_the_phone_unless_asked(self):
+        found = SimpleNamespace(users=[_user(9, "Ann", contact=True)])
+        c = AccountClient(answers={"AddContactRequest": found, "ImportContactsRequest": found})
+        self.cli(c, "contact-add", BOT, "--first-name", "Ann")
+        self.cli(c, "contact-add", BOT, "--first-name", "Ann", "--share-phone")
+        self.assertEqual([bool(r.add_phone_privacy_exception) for r in c.sent("AddContactRequest")], [False, True])
+        self.assertTrue(self.cli(c, "contact-add", "+100", "--first-name", "Ann")["ok"])
+        c = AccountClient(answers={"ImportContactsRequest": SimpleNamespace(users=[])})
+        self.assertFalse(self.cli(c, "contact-add", "+100", "--first-name", "Ann")["ok"])
+
+    def test_remove_contact(self):
+        c = AccountClient({9: _user(9, "Ann", contact=True), 8: _user(8, "Bob")}, {"DeleteContactsRequest": None})
+        self.assertTrue(self.cli(c, "contact-remove", "9")["changed"])
+        self.assertFalse(self.cli(c, "contact-remove", "8")["changed"])
+
+    def profile(self, *argv):
+        c = AccountClient({"me": None}, {
+            "UpdateProfileRequest": None, "UploadProfilePhotoRequest": None, "GetFullUserRequest": SimpleNamespace(
+                users=[_user(7, "Me")], full_user=SimpleNamespace(about="bio"))})
+        c.get_input_entity = self.self_peer
+        return c, self.cli(c, "profile", *argv)
+
+    async def self_peer(self, _):
+        from telethon.tl import types
+        return types.InputPeerSelf()
+
+    def test_profile_sends_only_what_was_given(self):
+        c, out = self.profile()
+        self.assertEqual((self.names(c), out["changed"]), (["GetFullUserRequest"], []))
+        c, out = self.profile("--about", "bio", "--first-name", "Me")  # what it already is
+        self.assertEqual((c.sent("UpdateProfileRequest"), out["changed"]), ([], []))
+        c, out = self.profile("--about", "", "--last-name", "B", "--first-name", "Me")
+        request = c.sent("UpdateProfileRequest")[0]
+        self.assertEqual((request.first_name, request.last_name, request.about), (None, "B", ""))
+        self.assertEqual(out["changed"], ["last_name", "about"])
+
+    def test_account_takeover_settings_are_not_offered(self):
+        options = {o for a in tc.build_parser()._actions if a.dest == "command"
+                   for o in a.choices["profile"]._option_string_actions}
+        self.assertEqual(options, {"-h", "--help", "--first-name", "--last-name", "--about", "--photo", "--show-tokens"})
+
+    def test_photo_file_name_does_not_come_from_the_chat(self):
+        c = AccountClient({50: _channel(username="evil.command")})
+        self.cli(c, "download-photo", CHANNEL, "--out", str(self.outside))
+        self.assertEqual(c.calls, [("download_profile_photo", str(self.outside / f"{CHANNEL}.jpg"))])
+
+
+class TestButtons(unittest.TestCase):
+    """What a button does has to be visible before anybody approves a `click`."""
+
+    def test_every_kind_shows_what_it_does(self):
+        from telethon.tl import types as t
+        inline = [t.InlineButtonTypeCallback(b"yes"), t.InlineButtonTypeUrl("https://a.example"),
+                  t.InlineButtonTypeUrlAuth("https://b.example", 1), t.InlineButtonTypeSwitchInline("q"),
+                  t.InlineButtonTypeWebView("https://c.example"), t.InlineButtonTypeBuy()]
+        markup = t.ReplyInlineMarkup([t.KeyboardInlineButtonRow([t.KeyboardInlineButton("B", k) for k in inline])])
+        shown = [{k: v for k, v in b.items() if k not in ("row", "col", "text")} for b in tc.serialize_buttons(markup)]
+        self.assertEqual(shown, [
+            {"type": "callback", "data": "eWVz"}, {"type": "url", "url": "https://a.example"},
+            {"type": "url_auth", "url": "https://b.example"}, {"type": "switch_inline", "query": "q"},
+            {"type": "InlineButtonTypeWebView", "url": "https://c.example"}, {"type": "InlineButtonTypeBuy"}])
+
+    def test_keyboard_text(self):
+        from telethon.tl import types as t
+        markup = t.ReplyKeyboardMarkup([t.KeyboardButtonRow([t.KeyboardButton("Hi", t.ButtonTypeDefault())])])
+        self.assertEqual(tc.serialize_buttons(markup), [{"row": 0, "col": 0, "text": "Hi", "type": "text"}])
+
+
+class TestBotTokensAreHidden(unittest.TestCase):
+    TOKEN = "1234567890:" + "AAbb-_" * 6
+
+    def _emit(self, show):
+        out = io.StringIO()
+        orig, tc._SHOW_TOKENS = tc._SHOW_TOKENS, show
+        try:
+            with contextlib.redirect_stdout(out):
+                tc._emit_json([{"text": f"Use this token:\n{self.TOKEN}\nKeep it safe", "id": 5}])
+        finally:
+            tc._SHOW_TOKENS = orig
+        return out.getvalue()
+
+    def test_hidden_by_default_with_the_bot_id_readable(self):
+        self.assertNotIn(self.TOKEN.split(":")[1], self._emit(False))
+        self.assertIn("1234567890:[bot token hidden", self._emit(False))
+
+    def test_show_tokens_prints_it(self):
+        self.assertIn(self.TOKEN, self._emit(True))
+
+    def test_hidden_in_errors_too(self):
+        def fail():
+            raise ValueError(f"bad value {self.TOKEN}")
+        orig, tc.make_client = tc.make_client, fail
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err), self.assertRaises(SystemExit), \
+                    unittest.mock.patch("sys.argv", ["tg", "folders"]):
+                tc.main()
+        finally:
+            tc.make_client = orig
+        self.assertIn("1234567890:[bot token hidden", err.getvalue())
+        self.assertNotIn(self.TOKEN, err.getvalue())
+
+    def test_ordinary_text_is_untouched(self):
+        text = "call at 12345678:30, https://t.me/c/1234567890/42"
+        self.assertEqual(tc._hide_bot_tokens(text), text)
 
 
 class TestDownloadDefault(unittest.TestCase):

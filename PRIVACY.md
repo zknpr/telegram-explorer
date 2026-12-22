@@ -1,6 +1,6 @@
 # Privacy Policy
 
-Last updated: 2026-10-08
+Last updated: 2026-12-22
 
 Unofficial Telegram Explorer ("the plugin") is open-source software that runs entirely on your
 own computer. The author does not operate any server for it and does not receive, collect,
@@ -10,7 +10,8 @@ store, or sell any data from you or the people you talk to.
 
 When you or your AI agent run a command, the plugin connects to Telegram's servers with your own
 Telegram API credentials and session, and reads or changes only what that command asks for:
-chats, messages, contacts, group members, media, and bot buttons on your account.
+chats, messages, contacts, group members, media, bot buttons, folders, and the profile of your
+account.
 
 ## What the plugin stores, and where
 
@@ -20,7 +21,7 @@ Everything stays on your computer, in files only your user account can read:
 |---|---|---|
 | API credentials | `~/.config/telegram-explorer/credentials.json` | Your `api_id` and `api_hash` (not created if you use the `TELEGRAM_API_ID`/`TELEGRAM_API_HASH` environment variables) |
 | Session | `~/.config/telegram-explorer/telegram.session` | Telethon's login key, its cache of entities it has seen (ids, usernames, names, phone numbers), and hashes of files you uploaded |
-| Chat cache | `~/.config/telegram-explorer/cache.json` | Ids, display names, and types of chats you listed or used, your aliases for them, and when they were first seen and last used |
+| Chat cache | `~/.config/telegram-explorer/cache.json` | Ids, display names, and types of chats you listed or used and of contacts you listed, your aliases for them, and when they were first seen and last used |
 | Downloads | `~/.local/share/telegram-explorer/downloads/` (or the folder you choose) | Media files you asked the agent to download |
 
 The plugin does not store message text. It keeps these files until you delete them; nothing

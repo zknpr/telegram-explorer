@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["telethon==1.45.0"]
+# dependencies = ["telethon==1.46.0"]
 # ///
 """
 Telegram client CLI for AI coding agents.
@@ -25,6 +25,7 @@ import contextlib
 import getpass
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -51,12 +52,30 @@ DOWNLOAD_DIR = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / 
     / "telegram-explorer" / "downloads"
 
 # Import the cache module (same directory as this file).
-from cache import Cache
+from cache import AmbiguousMatchError, Cache
 
 # Module-level cache instance. Loaded once per script invocation.
 # Each CLI call is a fresh process, so there is no cross-invocation memory
 # concern; state lives entirely in the on-disk JSON file.
 _CACHE = Cache(CACHE_PATH)
+
+# Bot API tokens, as BotFather sends them in clear text. Output goes into agent
+# transcripts that stay on disk, and a token is full control of the bot, so it is
+# hidden unless --show-tokens is given. The part before the colon is the bot's
+# public ID and stays readable.
+_BOT_TOKEN_RE = re.compile(r"(\d{8,12}):[A-Za-z0-9_-]{30,}")
+_SHOW_TOKENS = False
+
+
+def _hide_bot_tokens(data):
+    """Return `data` with every bot token inside its strings masked."""
+    if isinstance(data, str):
+        return _BOT_TOKEN_RE.sub(r"\1:[bot token hidden, use --show-tokens]", data)
+    if isinstance(data, dict):
+        return {k: _hide_bot_tokens(v) for k, v in data.items()}
+    if isinstance(data, (list, tuple)):
+        return [_hide_bot_tokens(v) for v in data]
+    return data
 
 
 def _emit_json(data):
@@ -71,6 +90,8 @@ def _emit_json(data):
     When empty the original payload is printed directly so existing callers
     are not broken (no wrapping on the happy path).
     """
+    if not _SHOW_TOKENS:
+        data = _hide_bot_tokens(data)
     if _CACHE.warnings:
         # Wrap the result in an envelope only when warnings exist; otherwise
         # preserve the original shape (plain array or object) so existing
@@ -271,7 +292,69 @@ def _entity_to_cache_dict(entity):
 
 
 
-async def resolve_chat_with_cache(client, query, strict=False):
+def _migrated_to(entity):
+    """Signed ID of the supergroup a basic group was converted to, or None."""
+    target = getattr(entity, "migrated_to", None)
+    return -(1_000_000_000_000 + target.channel_id) if target else None
+
+
+def _remember_migration(chat):
+    """Fold a converted basic group's cache entry into its supergroup's."""
+    new_id = str(_migrated_to(chat))
+    # The old title is frozen at conversion; prefer the name already known.
+    name = _CACHE.entries.get(new_id, {}).get("name") or chat.title
+    _CACHE.merge_migrated(str(-chat.id), {"id": new_id, "name": name, "type": "channel"})
+
+
+async def _merge_migrated_groups(client, chat_ids):
+    """Ask Telegram which of these basic groups were converted and merge those.
+    Returns whether any was."""
+    from telethon.tl.functions.messages import GetChatsRequest
+
+    if not chat_ids:
+        return False
+    found = await client(GetChatsRequest([abs(int(i)) for i in chat_ids]))
+    converted = [c for c in found.chats if _migrated_to(c)]
+    for chat in converted:
+        _remember_migration(chat)
+    return bool(converted)
+
+
+_SELF_NAMES = ("me", "self")  # Telethon's names for the account itself (Saved Messages)
+
+
+def _is_guess(query):
+    """
+    True unless `query` names exactly one account by itself: a numeric ID,
+    +phone, valid @username, t.me link, or me/self.
+
+    get_entity() reads a bare word as a public username ("marco" becomes
+    whoever owns @marco) and falls back to a display-name match for an invalid
+    one ("@Marco Rossi"). Both are chosen by strangers, so outbound commands
+    must never hand it text that did not resolve from the cache, and what a read
+    finds this way is cached as `guessed`.
+    """
+    from telethon.utils import parse_username
+
+    if query.lower() in _SELF_NAMES:
+        return False
+    if not _CACHE.looks_like_id(query):
+        return True
+    is_link_or_username = query.startswith("@") or "/" in query
+    return is_link_or_username and not parse_username(query)[0]
+
+
+def _refuse_guess(query):
+    if not _is_guess(query):
+        return
+    raise LookupError(
+        f"{query!r} is not a known chat name or alias, so nothing was done. Use "
+        "@username, a numeric ID or a t.me link, or run `dialogs` to cache chat names."
+    )
+
+
+async def resolve_chat_with_cache(client, query, strict=False, touch=True, history=True,
+                                  message_ids=False):
     """
     Resolve a <chat> argument via the cache first, with invalidate-on-failure
     and retry. On any non-synthetic resolution path (cache hit, cache miss,
@@ -286,6 +369,19 @@ async def resolve_chat_with_cache(client, query, strict=False):
     strict=True (outbound commands) disables the recency tiebreak between
     several partial name matches, so a look-alike display name whose chat
     was merely read more recently can't silently receive outbound content.
+    It also refuses text that only Telethon could guess at (_refuse_guess).
+
+    touch=False caches the entity without making it the `last` used chat, for
+    arguments that are not the conversation itself (the <user> of `promote`).
+
+    Converted groups: a name, alias or `last` that leads to a basic group which
+    became a supergroup follows Telegram's pointer to the new chat. The old ID
+    itself still reads the old history, but is refused when strict: message IDs
+    start over in the supergroup, so `delete <old id> --message-ids 5` must not
+    be redirected to an unrelated message. history=False refuses it as well, for
+    reads about members, which the old group no longer has. For the same reason
+    message_ids=True (the command names messages by ID) refuses the one call
+    that discovers a conversion: the caller's IDs may come from the old group.
 
     Invalidation: if a cache-hit's re-resolution fails with "not found" /
     "invalid peer" class errors, drop the stale entry and retry via the
@@ -301,17 +397,30 @@ async def resolve_chat_with_cache(client, query, strict=False):
     STALE_ERRORS = (PeerIdInvalidError, ChannelPrivateError,
                     UsernameNotOccupiedError, UserIdInvalidError)
 
-    cached = None
-    try:
-        cached = _CACHE.resolve(query, api_fallback_fn=None, strict=strict)
-    except LookupError:
-        pass  # cache miss — use the query string directly
+    cached, guessed, discovered = None, False, False
+    # me/self skip the cache: "me" would otherwise partially match "James".
+    if query.lower() not in _SELF_NAMES:
+        try:
+            try:
+                cached = _CACHE.resolve(query, api_fallback_fn=None, strict=strict)
+            except AmbiguousMatchError as exc:
+                # The usual cause is a converted group beside its supergroup.
+                groups = [c["id"] for c in exc.candidates
+                          if _CACHE.entries[c["id"]].get("type") == "group"]
+                if not await _merge_migrated_groups(client, groups):
+                    raise
+                _CACHE.save_atomic()
+                discovered = True
+                cached = _CACHE.resolve(query, api_fallback_fn=None, strict=strict)
+        except LookupError:
+            pass  # cache miss — use the query string directly
 
     # Pick the identifier we'll hand to Telethon. For a cache hit, that's
     # the stored wire-form id; for miss or direct-ID, it's the raw query.
     if cached is not None and not cached.get("_synthetic"):
         # Cache hit (non-direct): use the stored wire-form id.
         ident = cached["id"]
+        guessed = bool(cached.get("guessed"))  # reading it again confirms nothing
         try:
             entity = await resolve_entity(client, ident)
         except STALE_ERRORS:
@@ -326,19 +435,44 @@ async def resolve_chat_with_cache(client, query, strict=False):
                 raise LookupError(
                     "last-used chat no longer exists; cache entry removed"
                 )
+            if strict:
+                _refuse_guess(query)
+            guessed = _is_guess(query)
             entity = await resolve_entity(client, query)
     else:
         # Direct-ID short-circuit OR cache miss: resolve via the raw query.
         # `resolve_entity` already handles all direct-ID forms and will
         # raise a Telethon error if the chat is unknown.
+        if strict:
+            _refuse_guess(query)
+        guessed = _is_guess(query)
         entity = await resolve_entity(client, query)
+
+    if _migrated_to(entity):
+        _remember_migration(entity)
+        _CACHE.save_atomic()
+        if cached is None or cached.get("_synthetic"):
+            moved = (f"group {-entity.id} became the supergroup {_migrated_to(entity)}; "
+                     "message IDs are different there")
+            if strict or not history:
+                raise ValueError(f"{moved}. Nothing was done; use the new ID")
+            print(json.dumps({"warning": f"{moved}. This reads the old group's history"}), file=sys.stderr)
+            return entity
+        discovered = True
+        entity = await client.get_entity(entity.migrated_to)
+    if discovered and message_ids:
+        raise ValueError(f"{query!r} became a supergroup, where message IDs start over. Nothing was "
+                         "done; read the messages again and use the new IDs")
 
     # Always populate the cache operationally post-resolution. This is the
     # unified tail for all three paths (hit, miss, direct-ID): keeps the
     # cache in sync with server-side renames, records last_used_at, and
     # makes `cmd_alias_add` work uniformly on direct-ID input without any
     # special case.
-    _CACHE.upsert_from_operation(_entity_to_cache_dict(entity))
+    if touch:
+        _CACHE.upsert_from_operation(_entity_to_cache_dict(entity), guessed=guessed)
+    else:
+        _CACHE.upsert_from_listing(_entity_to_cache_dict(entity))
     _CACHE.save_atomic()
     return entity
 
@@ -362,6 +496,7 @@ def serialize_buttons(reply_markup):
       - url: has 'url' field
       - switch_inline: has 'query' field (inline query string)
       - text: plain keyboard button with no extra data
+      - anything else: Telegram's type name, with 'url' if it has one
     Returns a flat list of button dicts with row/col indices for click targeting.
     Returns None if no reply_markup or no rows present.
     """
@@ -379,27 +514,33 @@ def serialize_buttons(reply_markup):
             }
 
             # --- Determine button type from Telethon class name ---
-            btn_type = type(btn).__name__
+            action = btn.type
+            btn_type = type(action).__name__
 
-            if btn_type == "KeyboardButtonCallback":
+            if btn_type == "InlineButtonTypeCallback":
                 # Callback button: data is bytes, encode as base64 for JSON safety
                 btn_data["type"] = "callback"
-                btn_data["data"] = base64.b64encode(btn.data).decode("ascii") if btn.data else None
-            elif btn_type == "KeyboardButtonUrl":
+                btn_data["data"] = base64.b64encode(action.data).decode("ascii") if action.data else None
+            elif btn_type == "InlineButtonTypeUrl":
                 # URL button: opens a link when clicked
                 btn_data["type"] = "url"
-                btn_data["url"] = btn.url
-            elif btn_type == "KeyboardButtonSwitchInline":
+                btn_data["url"] = action.url
+            elif btn_type == "InlineButtonTypeSwitchInline":
                 # Switch-inline button: triggers inline query in another chat
                 btn_data["type"] = "switch_inline"
-                btn_data["query"] = btn.query
-            elif btn_type == "KeyboardButtonUrlAuth":
+                btn_data["query"] = action.query
+            elif btn_type == "InlineButtonTypeUrlAuth":
                 # URL auth button: opens URL with authorization
                 btn_data["type"] = "url_auth"
-                btn_data["url"] = btn.url
-            else:
-                # Fallback for any other button type (plain text keyboard, etc.)
+                btn_data["url"] = action.url
+            elif btn_type == "ButtonTypeDefault":
                 btn_data["type"] = "text"
+            else:
+                # Never call an unknown kind "text": after Telethon renamed these classes,
+                # that made every button look harmless. Show Telegram's own name instead.
+                btn_data["type"] = btn_type
+                if getattr(action, "url", None):
+                    btn_data["url"] = action.url
 
             buttons.append(btn_data)
 
@@ -500,6 +641,9 @@ def serialize_entity(entity):
         data["verified"] = getattr(entity, "verified", False)
     # --- Chat/Channel-specific fields ---
     if hasattr(entity, "title"):
+        # `id` is Telegram's bare number; commands need the signed form.
+        data["chat_id"] = int(_entity_to_cache_dict(entity)["id"])
+        data["migrated_to"] = _migrated_to(entity)
         data["title"] = entity.title
         data["username"] = getattr(entity, "username", None)
         data["megagroup"] = getattr(entity, "megagroup", False)
@@ -576,18 +720,27 @@ async def cmd_dialogs(args):
     """
     List recent dialogs (chats, channels, groups, DMs).
     --limit controls how many to fetch (default 20).
-    Output: JSON array of dialog objects.
+    Output: JSON array of dialog objects. A group that became a supergroup is
+    listed once, under its new ID, with the old one in `migrated_from`.
     Side effect: upserts each returned dialog into the persistent cache
     (listing-style — does not bump last_used_at).
     """
     async with open_client() as client:
         dialogs = await client.get_dialogs(limit=args.limit)
+        converted = [d.entity for d in dialogs if _migrated_to(d.entity)]
+        dialogs = [d for d in dialogs if not _migrated_to(d.entity)]
         result = [serialize_dialog(d) for d in dialogs]
         # --- Populate cache from the listing. Each dialog's underlying entity
         # is upserted as a listing entry (first_seen_at set, last_used_at None). ---
         for d in dialogs:
             _CACHE.upsert_from_listing(_entity_to_cache_dict(d.entity))
+        for chat in converted:
+            _remember_migration(chat)
         _CACHE.save_atomic()
+        for item in result:
+            old_id = _CACHE.entries.get(str(item["id"]), {}).get("migrated_from")
+            if old_id:
+                item["migrated_from"] = int(old_id)
         _emit_json(result)
 
 
@@ -657,20 +810,50 @@ async def cmd_messages(args):
         _emit_json(result)
 
 
+def _parse_at(text):
+    """--at as an aware datetime (local time unless it has an offset), or None."""
+    from datetime import datetime, timedelta, timezone
+
+    if text is None:
+        return None
+    try:
+        at = datetime.fromisoformat(text).astimezone()
+    except ValueError:
+        raise ValueError(f"--at needs a time like 2026-12-31T09:00, got {text!r}") from None
+    # Telegram sends a message scheduled for right now immediately.
+    if at < datetime.now(timezone.utc) + timedelta(minutes=1):
+        raise ValueError(f"--at {at.isoformat()} is not at least a minute ahead; nothing was sent")
+    return at
+
+
+def _serialize_scheduled(msg):
+    """Scheduled messages have their own numbering. Calling theirs `scheduled_id`
+    keeps it out of `delete` or `edit`, where it would name an unrelated message."""
+    data = serialize_message(msg)
+    return {"scheduled_id": data.pop("id"), "sends_at": data.pop("date"), **data}
+
+
+def _emit_sent(msg, at):
+    _emit_json(_serialize_scheduled(msg) if at else serialize_message(msg))
+
+
 async def cmd_send(args):
     """
     Send a new text message to a chat.
-    --topic sends to a specific forum topic by its ID.
+    --topic sends to a specific forum topic by its ID; --at schedules it.
     Output: JSON object of the sent message.
     """
+    at = _parse_at(args.at)
     async with open_client() as client:
         entity = await resolve_chat_with_cache(client, args.chat, strict=True)
         kwargs = {"entity": entity, "message": args.text, "parse_mode": None}
         if args.topic:
             # reply_to=topic_id sends the message into that forum topic thread
             kwargs["reply_to"] = args.topic
+        if at:
+            kwargs["schedule"] = at
         msg = await client.send_message(**kwargs)
-        _emit_json(serialize_message(msg))
+        _emit_sent(msg, at)
 
 
 async def cmd_reply(args):
@@ -679,10 +862,12 @@ async def cmd_reply(args):
     --message-id is the target message, --text is the reply body.
     Output: JSON object of the sent reply message.
     """
+    at = _parse_at(args.at)
     async with open_client() as client:
-        entity = await resolve_chat_with_cache(client, args.chat, strict=True)
-        msg = await client.send_message(entity, args.text, reply_to=args.message_id, parse_mode=None)
-        _emit_json(serialize_message(msg))
+        entity = await resolve_chat_with_cache(client, args.chat, strict=True, message_ids=True)
+        msg = await client.send_message(entity, args.text, reply_to=args.message_id, parse_mode=None,
+                                        schedule=at)
+        _emit_sent(msg, at)
 
 
 async def cmd_forward(args):
@@ -692,14 +877,15 @@ async def cmd_forward(args):
     <to_chat> is the destination.
     Output: JSON object of the forwarded message.
     """
+    at = _parse_at(args.at)
     async with open_client() as client:
-        from_entity = await resolve_chat_with_cache(client, args.from_chat)
+        from_entity = await resolve_chat_with_cache(client, args.from_chat, message_ids=True)
         to_entity = await resolve_chat_with_cache(client, args.to_chat, strict=True)
-        result = await client.forward_messages(to_entity, args.message_id, from_entity)
+        result = await client.forward_messages(to_entity, args.message_id, from_entity, schedule=at)
         # forward_messages returns a list when given a single ID; unwrap it
         if isinstance(result, list):
             result = result[0]
-        _emit_json(serialize_message(result))
+        _emit_sent(result, at)
 
 
 async def cmd_edit(args):
@@ -709,7 +895,7 @@ async def cmd_edit(args):
     Output: JSON object of the edited message.
     """
     async with open_client() as client:
-        entity = await resolve_chat_with_cache(client, args.chat, strict=True)
+        entity = await resolve_chat_with_cache(client, args.chat, strict=True, message_ids=True)
         msg = await client.edit_message(entity, args.message_id, args.text, parse_mode=None)
         _emit_json(serialize_message(msg))
 
@@ -721,7 +907,7 @@ async def cmd_delete(args):
     Output: JSON object with list of deleted IDs and success status.
     """
     async with open_client() as client:
-        entity = await resolve_chat_with_cache(client, args.chat, strict=True)
+        entity = await resolve_chat_with_cache(client, args.chat, strict=True, message_ids=True)
         ids = [int(x.strip()) for x in args.message_ids.split(",")]
         result = await client.delete_messages(entity, ids)
         _emit_json({"deleted_ids": ids, "affected_messages": getattr(result, "pts_count", len(ids))})
@@ -737,7 +923,7 @@ async def cmd_react(args):
     from telethon.tl.types import ReactionEmoji
 
     async with open_client() as client:
-        entity = await resolve_chat_with_cache(client, args.chat, strict=True)
+        entity = await resolve_chat_with_cache(client, args.chat, strict=True, message_ids=True)
         await client(SendReactionRequest(
             peer=entity,
             msg_id=args.message_id,
@@ -768,7 +954,7 @@ async def cmd_participants(args):
     Output: JSON array of participant objects.
     """
     async with open_client() as client:
-        entity = await resolve_chat_with_cache(client, args.chat)
+        entity = await resolve_chat_with_cache(client, args.chat, history=False)
         kwargs = {"entity": entity, "limit": args.limit}
         if args.search:
             kwargs["search"] = args.search
@@ -796,7 +982,7 @@ async def cmd_download(args):
     Output: JSON object with the downloaded file path.
     """
     async with open_client() as client:
-        entity = await resolve_chat_with_cache(client, args.chat)
+        entity = await resolve_chat_with_cache(client, args.chat, message_ids=True)
         # Fetch the specific message by ID
         msgs = await client.get_messages(entity, ids=args.message_id)
         msg = msgs if not isinstance(msgs, list) else msgs[0] if msgs else None
@@ -849,8 +1035,8 @@ async def cmd_upload(args):
     --caption is optional text sent alongside the file.
     Output: JSON object of the sent message with media.
     """
-    # Validate the file before connecting so a refused upload never touches
-    # the network.
+    # Validate before connecting so a refused upload never touches the network.
+    at = _parse_at(args.at)
     file_path = Path(args.file)
     if not file_path.exists():
         print(json.dumps({"error": f"File not found: {args.file}"}), file=sys.stderr)
@@ -867,7 +1053,8 @@ async def cmd_upload(args):
         video_exts = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
         is_video = file_path.suffix.lower() in video_exts
         # voice_note=True sends the file as a playable voice message in Telegram
-        send_kwargs = {"caption": args.caption or "", "voice_note": getattr(args, "voice_note", False)}
+        send_kwargs = {"caption": args.caption or "", "voice_note": getattr(args, "voice_note", False),
+                       "schedule": at}
         if is_video:
             try:
                 import subprocess
@@ -898,7 +1085,7 @@ async def cmd_upload(args):
                 # render as document but the upload still goes through).
                 print(json.dumps({"warning": f"video probe failed: {e}; sending as document"}), file=sys.stderr)
         msg = await client.send_file(entity, str(file_path), **send_kwargs)
-        _emit_json(serialize_message(msg))
+        _emit_sent(msg, at)
 
 
 async def cmd_pinned(args):
@@ -926,7 +1113,7 @@ async def cmd_buttons(args):
     Output: JSON object with message_id and buttons array, or error if no buttons found.
     """
     async with open_client() as client:
-        entity = await resolve_chat_with_cache(client, args.chat)
+        entity = await resolve_chat_with_cache(client, args.chat, message_ids=True)
         # --- Fetch the single message by its ID ---
         msg = await client.get_messages(entity, ids=args.message_id)
         if not msg:
@@ -954,7 +1141,7 @@ async def cmd_click(args):
     Output: JSON object with the bot's callback response (message and/or alert text).
     """
     async with open_client() as client:
-        entity = await resolve_chat_with_cache(client, args.chat, strict=True)
+        entity = await resolve_chat_with_cache(client, args.chat, strict=True, message_ids=True)
         # --- Fetch the target message ---
         msg = await client.get_messages(entity, ids=args.message_id)
         if not msg:
@@ -1019,6 +1206,1179 @@ async def cmd_search_global(args):
         _emit_json(results)
 
 
+# ------------------------------------------------------------
+# Administrators, membership and folders
+# ------------------------------------------------------------
+
+_ADMIN_RIGHT_ALIASES = {
+    "post": "post_messages", "edit": "edit_messages", "delete": "delete_messages",
+    "ban": "ban_users", "invite": "invite_users", "pin": "pin_messages",
+    "info": "change_info", "topics": "manage_topics", "calls": "manage_call",
+}
+
+
+def _flags_on(rights):
+    """Names of the flags that are set on a ChatAdminRights/ChatBannedRights."""
+    return sorted(k for k, v in vars(rights).items() if v is True) if rights else []
+
+
+_RESTRICTION_ALIASES = {
+    "messages": "send_messages", "media": "send_media", "links": "embed_links", "polls": "send_polls",
+    "info": "change_info", "invite": "invite_users", "pin": "pin_messages", "topics": "manage_topics",
+}
+
+
+def _parse_flags(spec, flags_class, aliases):
+    """Turn "post,edit" into sorted full flag names of a Telethon class, refusing unknown ones."""
+    import inspect
+
+    known = [n for n in inspect.signature(flags_class).parameters if n != "until_date"]
+    names = {aliases.get(n, n) for n in
+             (part.strip().lower().replace("-", "_") for part in spec.split(",")) if n}
+    unknown = sorted(names - set(known))
+    if unknown:
+        raise ValueError(f"unknown rights: {', '.join(unknown)}. Known: {', '.join(known)}; "
+                         f"short forms: {', '.join(aliases)}")
+    return sorted(names)
+
+
+def _parse_admin_rights(spec, allow_add_admins):
+    """
+    Rights for `promote`. add_admins lets its holder create more administrators, so naming it is not
+    enough: it also needs --allow-add-admins.
+    """
+    from telethon.tl.types import ChatAdminRights
+
+    names = _parse_flags(spec, ChatAdminRights, _ADMIN_RIGHT_ALIASES)
+    if not names:
+        raise ValueError("--rights is empty; use `demote` to take all rights away")
+    if "add_admins" in names and not allow_add_admins:
+        raise ValueError("add_admins lets this account appoint further administrators; "
+                         "add --allow-add-admins if that is really wanted")
+    return names
+
+
+def _is_basic_group(chat):
+    """True for a basic group (Chat), False for a channel/supergroup."""
+    kind = type(chat).__name__
+    if kind not in ("Chat", "Channel"):
+        raise ValueError(f"expected a group or channel, got a {kind}")
+    return kind == "Chat"
+
+
+def _describe_user(user):
+    full = f"{getattr(user, 'first_name', None) or ''} {getattr(user, 'last_name', None) or ''}".strip()
+    return {
+        "id": user.id,
+        "name": full or None,
+        "username": getattr(user, "username", None),
+        "is_bot": bool(getattr(user, "bot", False)),
+        "is_self": bool(getattr(user, "is_self", False)),
+    }
+
+
+def _describe_chat(chat):
+    info = _entity_to_cache_dict(chat)
+    return {"id": int(info["id"]), "name": info["name"]}
+
+
+def _describe_membership(participant):
+    """
+    One shape for every participant type. `rights` is None for administrators
+    of basic groups, where Telegram has a single fixed set and lists nothing.
+    """
+    if participant is None:
+        return {"in_chat": False, "role": None}
+    kind = type(participant).__name__
+    if kind.endswith("Creator"):
+        role = "owner"
+    elif kind.endswith("Admin"):
+        role = "admin"
+    elif kind.endswith("Left"):
+        return {"in_chat": False, "role": None}
+    elif kind.endswith("Banned"):
+        denied = _flags_on(participant.banned_rights)
+        until = participant.banned_rights.until_date
+        return {
+            "in_chat": not participant.left,
+            "role": "banned" if "view_messages" in denied else "restricted",
+            "denied": denied,
+            "until": until.isoformat() if until else None,
+        }
+    else:
+        return {"in_chat": True, "role": "member"}
+
+    data = {"in_chat": True, "role": role,
+            "rights": _flags_on(participant.admin_rights) if hasattr(participant, "admin_rights") else None,
+            "title": getattr(participant, "rank", None)}
+    if kind == "ChannelParticipantAdmin":
+        data["promoted_by"] = participant.promoted_by
+        data["can_be_edited"] = bool(participant.can_edit)
+    return data
+
+
+async def _basic_group_members(client, chat):
+    """(participants, users by id) of a basic group."""
+    from telethon.tl.functions.messages import GetFullChatRequest
+
+    full = await client(GetFullChatRequest(chat.id))
+    listed = getattr(full.full_chat.participants, "participants", None)
+    if listed is None:  # ChatParticipantsForbidden
+        raise PermissionError("Telegram does not show you the members of this group")
+    return listed, {u.id: u for u in full.users}
+
+
+async def _get_membership(client, chat, user):
+    """The user's participant object in `chat`, or None when they are not in it."""
+    from telethon.errors import UserNotParticipantError
+    from telethon.tl.functions.channels import GetParticipantRequest
+
+    if _is_basic_group(chat):
+        listed, _ = await _basic_group_members(client, chat)
+        return next((p for p in listed if p.user_id == user.id), None)
+    try:
+        return (await client(GetParticipantRequest(chat, user))).participant
+    except UserNotParticipantError:
+        return None
+
+
+async def _resolve_chat_and_user(client, args, strict_chat):
+    """Resolve <chat> <user>. The user is always strict: rights questions and
+    changes about a look-alike are worse than an error."""
+    chat = await resolve_chat_with_cache(client, args.chat, strict=strict_chat, history=False)
+    _is_basic_group(chat)
+    user = await resolve_chat_with_cache(client, args.user, strict=True, touch=False)
+    if type(user).__name__ != "User":
+        raise ValueError(f"{args.user!r} is a {type(user).__name__}, not a user or bot")
+    return chat, user
+
+
+async def _change_admin(client, request, before):
+    """Run an admin change; add the likely reason when Telegram refuses the permission
+    for an administrator it marks as not editable. Other errors pass unchanged."""
+    from telethon.errors import ChatAdminRequiredError, UserAdminInvalidError
+
+    try:
+        await client(request)
+    except (ChatAdminRequiredError, UserAdminInvalidError) as exc:
+        if before.get("can_be_edited") is False:
+            raise PermissionError(
+                f"{exc} Telegram marks this administrator as not editable by you "
+                f"(promoted by {before['promoted_by']}); probably only the owner or whoever "
+                "promoted them can change their rights."
+            ) from exc
+        raise
+
+
+# Seconds to wait before each read-back; Telegram shows the old state for a moment.
+_READ_BACK_DELAYS = (0, 0.5, 1, 1.5, 2, 3)
+
+
+async def _read_back(client, chat, user, settled):
+    """
+    Membership after a change, read again until `settled(state)`. A state that
+    never settles comes back marked `unconfirmed`. The change already happened,
+    so a failure to read it must not look like a failure to make it.
+    """
+    state = {}
+    for delay in _READ_BACK_DELAYS:
+        await asyncio.sleep(delay)
+        try:
+            state = _describe_membership(await _get_membership(client, chat, user))
+        except Exception as exc:
+            state = {"error": f"the change was made, but reading it back failed: {type(exc).__name__}: {exc}"}
+            continue
+        if settled(state):
+            return state
+    if "error" not in state:
+        state["unconfirmed"] = "Telegram does not show the requested state yet; check again with `rights`"
+    return state
+
+
+async def cmd_create(args):
+    """
+    Create a channel, supergroup or basic group owned by the account.
+    Output: {ok, type, chat: {id, name}}.
+    """
+    from telethon.tl.functions.channels import CreateChannelRequest
+    from telethon.tl.functions.messages import CreateChatRequest
+
+    if args.about and args.type == "group":
+        raise ValueError("basic groups are created without a description; use --type supergroup")
+    async with open_client() as client:
+        if args.type == "group":
+            updates = (await client(CreateChatRequest(users=[], title=args.title))).updates
+        else:
+            updates = await client(CreateChannelRequest(
+                title=args.title, about=args.about or "",
+                broadcast=args.type == "channel" or None, megagroup=args.type == "supergroup" or None))
+        chat = updates.chats[0]
+        _CACHE.upsert_from_operation(_entity_to_cache_dict(chat))
+        _CACHE.save_atomic()
+        _emit_json({"ok": True, "type": args.type, "chat": _describe_chat(chat)})
+
+
+async def cmd_admins(args):
+    """
+    List the administrators of a group or channel with their rights.
+    Output: {chat, admins: [{id, name, username, is_bot, is_self, role, rights, ...}]}.
+    """
+    from telethon.tl.types import ChannelParticipantsAdmins
+
+    async with open_client() as client:
+        chat = await resolve_chat_with_cache(client, args.chat, history=False)
+        if _is_basic_group(chat):
+            listed, users = await _basic_group_members(client, chat)
+            pairs = [(users[p.user_id], p) for p in listed if p.user_id in users]
+        else:
+            pairs = [(u, u.participant) async for u in
+                     client.iter_participants(chat, filter=ChannelParticipantsAdmins)]
+        admins = [{**_describe_user(u), **_describe_membership(p)} for u, p in pairs]
+        admins = [a for a in admins if a["role"] in ("owner", "admin")]
+        admins.sort(key=lambda a: a["role"] != "owner")
+        _emit_json({"chat": _describe_chat(chat), "admins": admins})
+
+
+async def cmd_rights(args):
+    """
+    Show what one user or bot may do in a group or channel.
+    For ordinary members `denied` joins the chat's default restrictions with
+    their personal ones. Output: {chat, user, in_chat, role, rights | denied}.
+    """
+    async with open_client() as client:
+        chat, user = await _resolve_chat_and_user(client, args, strict_chat=False)
+        info = _describe_membership(await _get_membership(client, chat, user))
+        if info["role"] in ("member", "restricted"):
+            default = _flags_on(getattr(chat, "default_banned_rights", None))
+            info["denied"] = sorted({*info.get("denied", []), *default})
+        _emit_json({"chat": _describe_chat(chat), "user": _describe_user(user), **info})
+
+
+async def cmd_promote(args):
+    """
+    Make a user or bot administrator with exactly the named rights; rights not
+    named are taken away. Prints the rights before, and as Telegram reports them
+    afterwards, because it adds and drops some by itself.
+    """
+    from telethon.tl.functions.channels import EditAdminRequest
+    from telethon.tl.functions.messages import EditChatAdminRequest
+    from telethon.tl.types import ChatAdminRights
+
+    if bool(args.rights) == args.basic_admin:
+        raise ValueError("give either --rights, or --basic-admin for a basic group")
+    names = _parse_admin_rights(args.rights, args.allow_add_admins) if args.rights else None
+
+    async with open_client() as client:
+        chat, user = await _resolve_chat_and_user(client, args, strict_chat=True)
+        basic = _is_basic_group(chat)
+        if basic and names:
+            raise ValueError("this is a basic group: it has no individual rights, administrators "
+                             "get a fixed set. Use --basic-admin to give that set")
+        if not basic and not names:
+            raise ValueError("--basic-admin is only for basic groups; name the rights with --rights")
+        if args.title is not None and (basic or getattr(chat, "broadcast", False)):
+            raise ValueError("only supergroups have administrator titles")
+        before = _describe_membership(await _get_membership(client, chat, user))
+        if before["role"] == "owner":
+            raise ValueError("this account owns the chat; its rights cannot be edited")
+        title = args.title if args.title is not None else before.get("title") or ""
+        if basic:
+            if not before["in_chat"]:
+                raise ValueError("this account is not in the group; `add` it first")
+            await _change_admin(client, EditChatAdminRequest(chat.id, user, True), before)
+        else:
+            # The request replaces the title too, so the current one is sent along.
+            await _change_admin(client, EditAdminRequest(
+                chat, user, ChatAdminRights(**{n: True for n in names}), title), before)
+
+        # Rights that must be gone. Telegram gives these two by itself, so they prove nothing.
+        dropped = set(before.get("rights") or []) - set(names or []) - {"ban_users", "other"}
+
+        def settled(state):
+            if state["role"] != "admin" or basic:
+                return state["role"] == "admin"
+            rights = set(state["rights"])
+            return rights.issuperset(names) and not rights & dropped and (state["title"] or "") == title
+
+        after = await _read_back(client, chat, user, settled)
+        result = {"ok": "error" not in after and "unconfirmed" not in after, "chat": _describe_chat(chat),
+                  "user": _describe_user(user), "before": before, "after": after}
+        if names and after.get("rights") is not None:
+            result["not_granted"] = sorted(set(names) - set(after["rights"]))
+            result["added_by_telegram"] = sorted(set(after["rights"]) - set(names))
+        _emit_json(result)
+
+
+async def cmd_demote(args):
+    """
+    Take all administrator rights away. The account stays in the chat, except for
+    bots in channels: they can only be there as administrators, so they leave.
+    Output: {ok, changed, chat, user, before, after}.
+    """
+    from telethon.tl.functions.channels import EditAdminRequest
+    from telethon.tl.functions.messages import EditChatAdminRequest
+    from telethon.tl.types import ChatAdminRights
+
+    async with open_client() as client:
+        chat, user = await _resolve_chat_and_user(client, args, strict_chat=True)
+        before = _describe_membership(await _get_membership(client, chat, user))
+        if before["role"] == "owner":
+            raise ValueError("this account owns the chat; its rights cannot be edited")
+        if before["role"] != "admin":
+            # "Nothing to do" must not rest on an answer from before a recent `promote`.
+            await asyncio.sleep(_READ_BACK_DELAYS[-1])
+            before = _describe_membership(await _get_membership(client, chat, user))
+        result = {"ok": True, "changed": False, "chat": _describe_chat(chat),
+                  "user": _describe_user(user), "before": before, "after": before}
+        if before["role"] == "admin":
+            request = (EditChatAdminRequest(chat.id, user, False) if _is_basic_group(chat)
+                       else EditAdminRequest(chat, user, ChatAdminRights(), ""))
+            await _change_admin(client, request, before)
+            after = await _read_back(client, chat, user, lambda state: state["role"] != "admin")
+            result.update(after=after, changed=True,
+                          ok="error" not in after and "unconfirmed" not in after)
+        _emit_json(result)
+
+
+async def cmd_add(args):
+    """
+    Add a user or bot to a group or channel.
+    Telegram reports people it did not add (privacy settings) inside a successful
+    answer, so `ok` comes from that list and not from the call returning.
+    """
+    from telethon.errors import UserBotError
+    from telethon.tl.functions.channels import InviteToChannelRequest
+    from telethon.tl.functions.messages import AddChatUserRequest
+
+    async with open_client() as client:
+        chat, user = await _resolve_chat_and_user(client, args, strict_chat=True)
+        basic = _is_basic_group(chat)
+        if args.history and not basic:
+            raise ValueError("--history is only for basic groups; elsewhere the group's own setting decides")
+        before = _describe_membership(await _get_membership(client, chat, user))
+        result = {"ok": True, "changed": False, "chat": _describe_chat(chat),
+                  "user": _describe_user(user), "after": before}
+        if not before["in_chat"]:
+            try:
+                # fwd_limit: how many earlier messages the new member can read.
+                invited = await client(AddChatUserRequest(chat.id, user, args.history) if basic
+                                       else InviteToChannelRequest(chat, [user]))
+            except UserBotError as exc:
+                raise ValueError("bots can only be in a channel as administrators; "
+                                 "use `promote` with the rights it needs") from exc
+            if invited.missing_invitees:
+                result.update(ok=False, reason="Telegram did not add them, usually because of their "
+                                               "privacy settings; send them an invite link instead")
+            else:
+                after = await _read_back(client, chat, user, lambda state: state["in_chat"])
+                result.update(changed=True, after=after, ok=bool(after.get("in_chat")))
+        _emit_json(result)
+
+
+def _folder_title(folder):
+    return getattr(folder.title, "text", folder.title)
+
+
+async def _get_folders(client):
+    """The account's folders, without the built-in "All chats"."""
+    from telethon.tl.functions.messages import GetDialogFiltersRequest
+
+    result = await client(GetDialogFiltersRequest())
+    return [f for f in result.filters if hasattr(f, "id")]
+
+
+def _describe_folder(folder):
+    """Folder as JSON. Chat names come from the local cache, so they can be missing."""
+    from telethon.tl.types import InputPeerSelf
+    from telethon.utils import get_peer_id
+
+    def chats(peers):
+        out = []
+        for peer in peers:
+            if isinstance(peer, InputPeerSelf):
+                out.append({"id": None, "name": "Saved Messages"})
+            else:
+                pid = get_peer_id(peer)
+                out.append({"id": pid, "name": _CACHE.entries.get(str(pid), {}).get("name")})
+        return out
+
+    return {
+        "id": folder.id,
+        "title": _folder_title(folder),
+        "shared": type(folder).__name__ == "DialogFilterChatlist",
+        "chats": chats([*folder.pinned_peers, *folder.include_peers]),
+        "excluded": chats(getattr(folder, "exclude_peers", [])),
+        "rules": [r for r in ("contacts", "non_contacts", "groups", "broadcasts", "bots",
+                              "exclude_muted", "exclude_read", "exclude_archived")
+                  if getattr(folder, r, False)],
+    }
+
+
+def _find_folder(folders, wanted):
+    """One folder by numeric ID or exact title (case-insensitive), or None."""
+    hits = [f for f in folders if str(f.id) == wanted] or \
+           [f for f in folders if _folder_title(f).casefold() == wanted.casefold()]
+    if len(hits) > 1:
+        raise ValueError(f"several folders are called {wanted!r}; use the ID: {[f.id for f in hits]}")
+    if hits and type(hits[0]).__name__ == "DialogFilterChatlist":
+        raise ValueError(f"{wanted!r} is a shared folder; change it in the Telegram app")
+    return hits[0] if hits else None
+
+
+async def cmd_folders(args):
+    """List chat folders with their chats and rules. Output: JSON array."""
+    async with open_client() as client:
+        _emit_json([_describe_folder(f) for f in await _get_folders(client)])
+
+
+async def cmd_folder_add(args):
+    """
+    Put chats into a folder; --create makes the folder when it does not exist.
+    Everything else in the folder stays as it is.
+    """
+    from telethon.tl.functions.messages import UpdateDialogFilterRequest
+    from telethon.tl.types import DialogFilter, InputPeerSelf, TextWithEntities
+    from telethon.utils import get_input_peer, get_peer_id
+
+    async with open_client() as client:
+        # Resolve every chat first: one bad name must not leave half the work done.
+        peers = [get_input_peer(await resolve_chat_with_cache(client, c, strict=True, touch=False),
+                                allow_self=False) for c in args.chats]
+        folders = await _get_folders(client)
+        folder = _find_folder(folders, args.folder)
+        if folder is None:
+            if not args.create:
+                raise LookupError(f"no folder {args.folder!r}. Existing: "
+                                  f"{[_folder_title(f) for f in folders]}. Add --create to make it")
+            # 0 and 1 are reserved by Telegram.
+            free_id = next(i for i in range(2, 256) if i not in {f.id for f in folders})
+            folder = DialogFilter(id=free_id, title=TextWithEntities(args.folder, []),
+                                  pinned_peers=[], include_peers=[], exclude_peers=[])
+
+        def ids(peers_):
+            return {get_peer_id(p) for p in peers_ if not isinstance(p, InputPeerSelf)}
+
+        present = ids([*folder.pinned_peers, *folder.include_peers])
+        added = []
+        for peer in peers:
+            pid = get_peer_id(peer)
+            if pid not in present:
+                present.add(pid)
+                added.append(pid)
+                folder.include_peers.append(peer)
+        folder.exclude_peers = [p for p in folder.exclude_peers
+                                if isinstance(p, InputPeerSelf) or get_peer_id(p) not in added]
+        if added:
+            await client(UpdateDialogFilterRequest(folder.id, folder))
+        _emit_json({"ok": True, "added": added, "folder": _describe_folder(folder)})
+
+
+async def cmd_folder_remove(args):
+    """
+    Take chats out of a folder. The chats themselves are not touched. A chat that
+    is only there because of a folder rule is reported in `not_listed`.
+    """
+    from telethon.tl.functions.messages import UpdateDialogFilterRequest
+    from telethon.tl.types import InputPeerSelf
+    from telethon.utils import get_input_peer, get_peer_id
+
+    async with open_client() as client:
+        wanted = {get_peer_id(get_input_peer(
+            await resolve_chat_with_cache(client, c, strict=True, touch=False), allow_self=False))
+            for c in args.chats}
+        folders = await _get_folders(client)
+        folder = _find_folder(folders, args.folder)
+        if folder is None:
+            raise LookupError(f"no folder {args.folder!r}. Existing: {[_folder_title(f) for f in folders]}")
+        removed = set()
+        for field in ("pinned_peers", "include_peers"):
+            kept = []
+            for peer in getattr(folder, field):
+                pid = None if isinstance(peer, InputPeerSelf) else get_peer_id(peer)
+                if pid in wanted:
+                    removed.add(pid)
+                else:
+                    kept.append(peer)
+            setattr(folder, field, kept)
+        if removed:
+            await client(UpdateDialogFilterRequest(folder.id, folder))
+        _emit_json({"ok": True, "removed": sorted(removed), "not_listed": sorted(wanted - removed),
+                    "folder": _describe_folder(folder)})
+
+
+# ------------------------------------------------------------
+# Joining, leaving and moderation
+# ------------------------------------------------------------
+
+def _until(hours):
+    """End of a ban, restriction or link, or None for "no end"."""
+    from datetime import datetime, timedelta, timezone
+
+    if hours is None:
+        return None
+    # Telegram turns anything outside 30 seconds .. 366 days into "forever".
+    if not 0.02 <= hours <= 366 * 24:
+        raise ValueError("--hours must be between 0.02 and 8784; leave it out for no end")
+    return datetime.now(timezone.utc) + timedelta(hours=hours)
+
+
+def _remember_chat(chat):
+    """Cache a chat a request returned and make it `last`."""
+    _CACHE.upsert_from_operation(_entity_to_cache_dict(chat))
+    _CACHE.save_atomic()
+
+
+async def cmd_join(args):
+    """
+    Join a public group or channel, or one behind an invite link.
+    Output: {ok, joined, chat}; {ok, joined: false, pending: true} when an
+    administrator has to approve the request first; {ok: false, verify_with, ...}
+    when the chat lets people in only after a check by its bot.
+    """
+    from telethon.errors import InviteRequestSentError, UserAlreadyParticipantError
+    from telethon.tl.functions.channels import JoinChannelRequest
+    from telethon.tl.functions.messages import CheckChatInviteRequest, ImportChatInviteRequest
+    from telethon.tl.types.messages import ChatInviteJoinResultWebView
+    from telethon.utils import parse_username
+
+    link_hash, is_invite = parse_username(args.chat)
+    async with open_client() as client:
+        chat = result = None
+        try:
+            if is_invite:
+                result = await client(ImportChatInviteRequest(link_hash))
+            else:
+                chat = await resolve_chat_with_cache(client, args.chat, strict=True)
+                if _is_basic_group(chat):
+                    raise ValueError("a basic group can only be joined through an invite link")
+                result = await client(JoinChannelRequest(chat))
+        except InviteRequestSentError:
+            _emit_json({"ok": True, "joined": False, "pending": True})
+            return
+        except UserAlreadyParticipantError:
+            if not is_invite:
+                raise
+            chat = (await client(CheckChatInviteRequest(link_hash))).chat
+        if isinstance(result, ChatInviteJoinResultWebView):
+            bot = next((_describe_user(u) for u in result.users if u.id == result.bot_id), {"id": result.bot_id})
+            _emit_json({"ok": False, "joined": False, "verify_with": bot,
+                        "reason": "this chat only lets people in after a check by its bot; "
+                                  "join in the Telegram app"})
+            return
+        chat = chat or result.updates.chats[0]
+        _remember_chat(chat)
+        _emit_json({"ok": True, "joined": True, "chat": _describe_chat(chat)})
+
+
+async def cmd_leave(args):
+    """
+    Leave a group or channel. Refused for the owner: the chat would go on
+    without anyone in charge. Output: {ok, chat}.
+    """
+    from telethon.tl.functions.channels import LeaveChannelRequest
+    from telethon.tl.functions.messages import DeleteChatUserRequest
+    from telethon.tl.types import InputUserSelf
+
+    async with open_client() as client:
+        chat = await resolve_chat_with_cache(client, args.chat, strict=True, history=False)
+        basic = _is_basic_group(chat)
+        if getattr(chat, "creator", False):
+            raise ValueError("you own this chat; hand it over or delete it in the Telegram app")
+        await client(DeleteChatUserRequest(chat.id, InputUserSelf()) if basic else LeaveChannelRequest(chat))
+        _emit_json({"ok": True, "chat": _describe_chat(chat)})
+
+
+async def _moderate(client, args, refuse_admin=True):
+    """Resolve and read the target of kick/ban/unban/restrict: (chat, user, before)."""
+    chat, user = await _resolve_chat_and_user(client, args, strict_chat=True)
+    if getattr(user, "is_self", False):
+        raise ValueError("that is your own account; use `leave`")
+    before = _describe_membership(await _get_membership(client, chat, user))
+    if refuse_admin and before["role"] in ("owner", "admin"):
+        raise ValueError(f"this account is {before['role']} there; `demote` it first")
+    return chat, user, before
+
+
+def _emit_moderation(chat, user, before, after, changed=True):
+    _emit_json({"ok": "error" not in after and "unconfirmed" not in after, "changed": changed,
+                "chat": _describe_chat(chat), "user": _describe_user(user), "before": before, "after": after})
+
+
+async def cmd_kick(args):
+    """
+    Remove a member, who can come back. In supergroups and channels Telegram only
+    has "ban", so this bans and lifts the ban again; personal restrictions end too.
+    """
+    from telethon.tl.functions.channels import EditBannedRequest
+    from telethon.tl.functions.messages import DeleteChatUserRequest
+    from telethon.tl.types import ChatBannedRights
+
+    async with open_client() as client:
+        chat, user, before = await _moderate(client, args)
+        if not before["in_chat"]:
+            _emit_moderation(chat, user, before, before, changed=False)
+            return
+        if _is_basic_group(chat):
+            await client(DeleteChatUserRequest(chat.id, user))
+        else:
+            await client(EditBannedRequest(chat, user, ChatBannedRights(None, view_messages=True)))
+            await asyncio.sleep(_READ_BACK_DELAYS[1])  # lifting it at once can be lost
+            try:
+                await client(EditBannedRequest(chat, user, ChatBannedRights(None)))
+            except Exception as exc:
+                raise RuntimeError("they were removed but are still banned, because lifting the ban failed "
+                                   f"({type(exc).__name__}: {exc}); run `unban`") from exc
+        _emit_moderation(chat, user, before, await _read_back(
+            client, chat, user, lambda state: not state["in_chat"] and state["role"] != "banned"))
+
+
+async def cmd_ban(args):
+    """Remove a user and keep them out, for --hours or for good."""
+    from telethon.tl.functions.channels import EditBannedRequest
+    from telethon.tl.types import ChatBannedRights
+
+    until = _until(args.hours)
+    async with open_client() as client:
+        chat, user, before = await _moderate(client, args)
+        if _is_basic_group(chat):
+            raise ValueError("basic groups have no bans; `kick` them, or use `to-supergroup` first")
+        await client(EditBannedRequest(chat, user, ChatBannedRights(until, view_messages=True)))
+        _emit_moderation(chat, user, before, await _read_back(
+            client, chat, user, lambda state: state["role"] == "banned"))
+
+
+async def cmd_unban(args):
+    """Lift a ban or a member's personal restrictions. It does not add them back."""
+    from telethon.tl.functions.channels import EditBannedRequest
+    from telethon.tl.types import ChatBannedRights
+
+    async with open_client() as client:
+        chat, user, before = await _moderate(client, args)
+        if _is_basic_group(chat):
+            raise ValueError("basic groups have no bans or restrictions")
+        if before["role"] not in ("banned", "restricted"):
+            _emit_moderation(chat, user, before, before, changed=False)
+            return
+        await client(EditBannedRequest(chat, user, ChatBannedRights(None)))
+        _emit_moderation(chat, user, before, await _read_back(
+            client, chat, user, lambda state: state["role"] not in ("banned", "restricted")))
+
+
+async def cmd_restrict(args):
+    """
+    Take permissions from one member of a supergroup, for --hours or for good.
+    Replaces their earlier personal restrictions; `unban` lifts all of them.
+    """
+    from telethon.tl.functions.channels import EditBannedRequest
+    from telethon.tl.types import ChatBannedRights
+
+    until = _until(args.hours)
+    names = _parse_flags(args.deny, ChatBannedRights, _RESTRICTION_ALIASES)
+    if not names:
+        raise ValueError("--deny is empty; use `unban` to lift restrictions")
+    if "view_messages" in names:
+        raise ValueError("denying view_messages is a ban; use `ban`")
+    async with open_client() as client:
+        chat, user, before = await _moderate(client, args)
+        if _is_basic_group(chat) or getattr(chat, "broadcast", False):
+            raise ValueError("only supergroups can restrict single members")
+        await client(EditBannedRequest(chat, user, ChatBannedRights(until, **{n: True for n in names})))
+        _emit_moderation(chat, user, before, await _read_back(
+            client, chat, user,
+            lambda state: state["role"] == "restricted" and set(state["denied"]).issuperset(names)))
+
+
+# ------------------------------------------------------------
+# Chat settings
+# ------------------------------------------------------------
+
+async def _apply_in_order(steps):
+    """
+    Run (name, function) pairs and return the names that changed something.
+    Telegram has one request per setting, so a failure can come halfway; the
+    error then says what had already been changed.
+    """
+    from telethon.errors import ChatAboutNotModifiedError, ChatNotModifiedError, UsernameNotModifiedError
+
+    changed = []
+    for name, step in steps:
+        try:
+            await step()
+        except (ChatAboutNotModifiedError, ChatNotModifiedError, UsernameNotModifiedError):
+            continue
+        except Exception as exc:
+            if not changed:
+                raise
+            raise RuntimeError(f"{', '.join(changed)} changed, then {name} failed: "
+                               f"{type(exc).__name__}: {exc}") from exc
+        changed.append(name)
+    return changed
+
+
+def _picture(path):
+    """A local picture that may be uploaded; checked like every other upload."""
+    path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(f"File not found: {path}")
+    _refuse_secret_upload(path)
+    return str(path)
+
+
+async def cmd_chat_edit(args):
+    """
+    Change title, description, photo or public username of a group or channel.
+    Output: {ok, changed: [...], chat}.
+    """
+    from telethon.tl.functions.channels import EditPhotoRequest, EditTitleRequest, UpdateUsernameRequest
+    from telethon.tl.functions.messages import (
+        EditChatAboutRequest, EditChatPhotoRequest, EditChatTitleRequest)
+    from telethon.tl.types import InputChatUploadedPhoto
+
+    photo = _picture(args.photo) if args.photo else None
+    username = "" if args.private else args.username and args.username.removeprefix("@")
+    if args.title is None and args.about is None and photo is None and username is None:
+        raise ValueError("nothing to change; give --title, --about, --photo, --username or --private")
+    async with open_client() as client:
+        chat = await resolve_chat_with_cache(client, args.chat, strict=True, history=False)
+        basic = _is_basic_group(chat)
+        if basic and username is not None:
+            raise ValueError("a basic group cannot have a public username; use `to-supergroup` first")
+
+        async def set_photo():
+            uploaded = InputChatUploadedPhoto(file=await client.upload_file(photo))
+            await client(EditChatPhotoRequest(chat.id, uploaded) if basic else EditPhotoRequest(chat, uploaded))
+
+        steps = []
+        if args.title is not None:
+            steps.append(("title", lambda: client(
+                EditChatTitleRequest(chat.id, args.title) if basic else EditTitleRequest(chat, args.title))))
+        if args.about is not None:
+            steps.append(("about", lambda: client(EditChatAboutRequest(chat, args.about))))
+        if photo is not None:
+            steps.append(("photo", set_photo))
+        if username is not None:
+            steps.append(("username", lambda: client(UpdateUsernameRequest(chat, username))))
+        changed = await _apply_in_order(steps)
+        if "title" in changed:
+            chat.title = args.title
+            _remember_chat(chat)
+        _emit_json({"ok": True, "changed": changed, "chat": _describe_chat(chat)})
+
+
+async def cmd_to_supergroup(args):
+    """
+    Convert a basic group into a supergroup. This cannot be undone, and the group
+    gets a new ID, so it needs --confirm. Output: {ok, old_id, chat}.
+    """
+    from telethon.tl.functions.messages import MigrateChatRequest
+
+    if not args.confirm:
+        raise ValueError("converting a group cannot be undone; add --confirm if that is really wanted")
+    async with open_client() as client:
+        chat = await resolve_chat_with_cache(client, args.chat, strict=True, history=False)
+        if not _is_basic_group(chat):
+            raise ValueError("this is not a basic group; nothing to convert")
+        updates = await client(MigrateChatRequest(chat.id))
+        new = next((c for c in updates.chats if type(c).__name__ == "Channel"), None)
+        if new is None:
+            raise RuntimeError("the group was converted, but Telegram's answer does not name the "
+                               "supergroup; run `dialogs` to find it")
+        _CACHE.merge_migrated(str(-chat.id), _entity_to_cache_dict(new))
+        _remember_chat(new)
+        _emit_json({"ok": True, "old_id": -chat.id, "chat": _describe_chat(new)})
+
+
+def _describe_link(invite):
+    return {
+        "link": invite.link,
+        "title": invite.title,
+        "expires": invite.expire_date.isoformat() if invite.expire_date else None,
+        "max_uses": invite.usage_limit,
+        "uses": invite.usage or 0,
+        "needs_approval": bool(invite.request_needed),
+    }
+
+
+async def cmd_invite_link(args):
+    """
+    Show the chat's main invite link; --new makes an additional one, optionally
+    limited by --hours, --max-uses or --approval. Output: {ok, new, link, ...}.
+    """
+    from telethon.tl.functions.channels import GetFullChannelRequest
+    from telethon.tl.functions.messages import ExportChatInviteRequest, GetFullChatRequest
+
+    until = _until(args.hours)
+    if not args.new and (until or args.max_uses or args.approval or args.title):
+        raise ValueError("these options describe a new link; add --new")
+    if args.max_uses and args.approval:
+        raise ValueError("Telegram does not combine --max-uses with --approval")
+    async with open_client() as client:
+        chat = await resolve_chat_with_cache(client, args.chat, strict=True, history=False)
+        if args.new:
+            invite = await client(ExportChatInviteRequest(
+                chat, expire_date=until, usage_limit=args.max_uses, title=args.title,
+                request_needed=args.approval or None))
+        else:
+            full = await client(GetFullChatRequest(chat.id) if _is_basic_group(chat)
+                                else GetFullChannelRequest(chat))
+            invite = full.full_chat.exported_invite
+            if not hasattr(invite, "link"):
+                raise LookupError("no invite link is visible to you; administrators can make one with --new")
+        _emit_json({"ok": True, "new": args.new, **_describe_link(invite)})
+
+
+async def cmd_invite_revoke(args):
+    """
+    Stop an invite link from working. Revoking the main link makes Telegram
+    replace it at once. Output: {ok, revoked, replaced_by}.
+    """
+    from telethon.tl.functions.messages import EditExportedChatInviteRequest
+
+    async with open_client() as client:
+        chat = await resolve_chat_with_cache(client, args.chat, strict=True, history=False)
+        result = await client(EditExportedChatInviteRequest(chat, args.link, revoked=True))
+        new = getattr(result, "new_invite", None)
+        _emit_json({"ok": bool(result.invite.revoked), "revoked": result.invite.link,
+                    "replaced_by": new.link if new else None})
+
+
+# ------------------------------------------------------------
+# Your own view of a chat: read state, pins, mute, archive
+# ------------------------------------------------------------
+
+async def cmd_mark_read(args):
+    """
+    Mark a chat as read, up to --max-id or completely. In private chats the
+    other side sees this. Output: {ok, chat, unread_count}.
+    """
+    from telethon.tl.functions.messages import GetPeerDialogsRequest
+    from telethon.tl.types import InputDialogPeer
+    from telethon.utils import get_input_peer
+
+    if args.max_id is not None and args.max_id < 1:
+        raise ValueError("--max-id must be positive")
+    async with open_client() as client:
+        chat = await resolve_chat_with_cache(client, args.chat, strict=True,
+                                             message_ids=args.max_id is not None)
+        await client.send_read_acknowledge(chat, max_id=args.max_id)
+        state = await client(GetPeerDialogsRequest([InputDialogPeer(get_input_peer(chat))]))
+        _emit_json({"ok": True, "chat": _describe_chat(chat), "unread_count": state.dialogs[0].unread_count})
+
+
+async def _pin(args, unpin):
+    from telethon.tl.functions.messages import UnpinAllMessagesRequest, UpdatePinnedMessageRequest
+
+    # Telethon's pin_message() reads ID 0 as "unpin everything", hence the raw request.
+    if args.message_id is not None and args.message_id < 1:
+        raise ValueError("--message-id must be positive")
+    if unpin and (args.message_id is None) != args.all:
+        raise ValueError("give either --message-id or --all")
+    async with open_client() as client:
+        chat = await resolve_chat_with_cache(client, args.chat, strict=True,
+                                             message_ids=args.message_id is not None)
+        if args.message_id is None:
+            await client(UnpinAllMessagesRequest(chat))
+        elif unpin:
+            await client(UpdatePinnedMessageRequest(chat, args.message_id, unpin=True))
+        else:
+            await client(UpdatePinnedMessageRequest(chat, args.message_id, silent=not args.notify,
+                                                    pm_oneside=args.only_me))
+        _emit_json({"ok": True, "chat": _describe_chat(chat), "message_id": args.message_id,
+                    "pinned": not unpin})
+
+
+async def cmd_pin(args):
+    """Pin a message, silently unless --notify. In private chats it is pinned for
+    both sides unless --only-me."""
+    await _pin(args, unpin=False)
+
+
+async def cmd_unpin(args):
+    """Unpin one message, or --all."""
+    await _pin(args, unpin=True)
+
+
+async def _set_mute(args, mute_until):
+    from datetime import datetime, timezone
+    from telethon.tl.functions.account import GetNotifySettingsRequest, UpdateNotifySettingsRequest
+    from telethon.tl.types import InputNotifyPeer, InputPeerNotifySettings
+    from telethon.utils import get_input_peer
+
+    async with open_client() as client:
+        chat = await resolve_chat_with_cache(client, args.chat, strict=True)
+        peer = InputNotifyPeer(get_input_peer(chat))
+        # Only mute_until is set, so previews and sound stay as they are.
+        await client(UpdateNotifySettingsRequest(peer, InputPeerNotifySettings(mute_until=mute_until)))
+        until = (await client(GetNotifySettingsRequest(peer))).mute_until
+        muted = bool(until and until > datetime.now(timezone.utc))
+        _emit_json({"ok": muted == bool(mute_until), "chat": _describe_chat(chat), "muted": muted,
+                    "until": until.isoformat() if muted else None})
+
+
+async def cmd_mute(args):
+    """Mute a chat's notifications for --hours, or until `unmute`."""
+    await _set_mute(args, _until(args.hours) or 2**31 - 1)  # Telegram's "forever"
+
+
+async def cmd_unmute(args):
+    """Turn a chat's notifications back on."""
+    await _set_mute(args, 0)
+
+
+async def _set_archived(args, archived):
+    from telethon.tl.functions.folders import EditPeerFoldersRequest
+    from telethon.tl.types import InputFolderPeer
+    from telethon.utils import get_input_peer
+
+    async with open_client() as client:
+        chat = await resolve_chat_with_cache(client, args.chat, strict=True)
+        await client(EditPeerFoldersRequest([InputFolderPeer(get_input_peer(chat), int(archived))]))
+        _emit_json({"ok": True, "chat": _describe_chat(chat), "archived": archived})
+
+
+async def cmd_archive(args):
+    """Move a chat to the archive. An unmuted chat comes back on a new message."""
+    await _set_archived(args, True)
+
+
+async def cmd_unarchive(args):
+    """Move a chat back to the main list."""
+    await _set_archived(args, False)
+
+
+# ------------------------------------------------------------
+# Scheduled messages and special content
+# ------------------------------------------------------------
+
+async def cmd_scheduled(args):
+    """List messages waiting to be sent in a chat."""
+    async with open_client() as client:
+        chat = await resolve_chat_with_cache(client, args.chat)
+        _emit_json([_serialize_scheduled(m) for m in await client.get_messages(chat, limit=100, scheduled=True)])
+
+
+async def cmd_scheduled_delete(args):
+    """Cancel scheduled messages by the IDs `scheduled` shows."""
+    from telethon.tl.functions.messages import DeleteScheduledMessagesRequest
+
+    ids = [int(x) for x in args.message_ids.split(",")]
+    async with open_client() as client:
+        chat = await resolve_chat_with_cache(client, args.chat, strict=True)
+        waiting = {m.id for m in await client.get_messages(chat, limit=100, scheduled=True)}
+        # Already sent or never there: an ordinary message ID must not look cancelled.
+        missing = sorted(set(ids) - waiting)
+        cancel = [i for i in ids if i in waiting]
+        if cancel:
+            await client(DeleteScheduledMessagesRequest(chat, cancel))
+        _emit_json({"ok": not missing, "cancelled": cancel, "not_scheduled": missing})
+
+
+async def _send_media(args, media):
+    async with open_client() as client:
+        chat = await resolve_chat_with_cache(client, args.chat, strict=True)
+        _emit_json(serialize_message(await client.send_file(chat, media)))
+
+
+async def cmd_send_location(args):
+    """Send a point on the map."""
+    from telethon.tl.types import InputGeoPoint, InputMediaGeoPoint
+
+    if not (-90 <= args.lat <= 90 and -180 <= args.lon <= 180):
+        raise ValueError("--lat must be within ±90 and --lon within ±180")
+    await _send_media(args, InputMediaGeoPoint(InputGeoPoint(args.lat, args.lon)))
+
+
+async def cmd_send_contact(args):
+    """Send a contact card. This shares the phone number with everyone in the chat."""
+    from telethon.tl.types import InputMediaContact
+
+    await _send_media(args, InputMediaContact(args.phone, args.first_name, args.last_name, ""))
+
+
+async def cmd_poll(args):
+    """Send a poll, anonymous unless --public; --quiz N marks option N as correct."""
+    from telethon.tl.types import InputMediaPoll, InputPollAnswer, Poll, TextWithEntities
+
+    options = args.option
+    if len(options) < 2 or len(set(options)) != len(options):
+        raise ValueError("a poll needs at least two different --option values")
+    if args.quiz is not None and (args.multiple or not 1 <= args.quiz <= len(options)):
+        raise ValueError(f"--quiz takes the number of the correct option (1-{len(options)}), without --multiple")
+    # Not PollAnswer, as in received polls: Telegram refuses every correct answer with it.
+    answers = [InputPollAnswer(TextWithEntities(text, [])) for text in options]
+    await _send_media(args, InputMediaPoll(
+        Poll(id=0, hash=0, question=TextWithEntities(args.question, []), answers=answers,
+             public_voters=args.public or None, multiple_choice=args.multiple or None,
+             quiz=args.quiz is not None or None),
+        correct_answers=[args.quiz - 1] if args.quiz is not None else None))
+
+
+async def cmd_start_bot(args):
+    """
+    Press "Start" on a bot, with --param as in t.me/<bot>?start=<param>. With
+    --chat the bot is added to that group and started there.
+    """
+    from telethon.tl.functions.messages import StartBotRequest
+
+    if args.chat and not args.param:
+        raise ValueError("--chat needs --param; use `add` to just add the bot")
+    async with open_client() as client:
+        bot = await resolve_chat_with_cache(client, args.bot, strict=True, touch=not args.chat)
+        if not getattr(bot, "bot", False):
+            raise ValueError(f"{args.bot!r} is not a bot")
+        chat = await resolve_chat_with_cache(client, args.chat, strict=True, history=False) if args.chat else bot
+        if args.param:
+            await client(StartBotRequest(bot, chat, args.param))
+        else:
+            await client.send_message(bot, "/start", parse_mode=None)
+        _emit_json({"ok": True, "bot": _describe_user(bot), "chat": _describe_chat(chat)})
+
+
+# ------------------------------------------------------------
+# People and your own profile
+# ------------------------------------------------------------
+
+async def _resolve_person(client, query):
+    user = await resolve_chat_with_cache(client, query, strict=True, touch=False)
+    if type(user).__name__ != "User":
+        raise ValueError(f"{query!r} is a {type(user).__name__}, not a user or bot")
+    return user
+
+
+async def cmd_block(args):
+    """Block a user or bot: they can no longer write to you."""
+    from telethon.tl.functions.contacts import BlockRequest
+
+    async with open_client() as client:
+        user = await _resolve_person(client, args.user)
+        _emit_json({"ok": bool(await client(BlockRequest(user))), "user": _describe_user(user), "blocked": True})
+
+
+async def cmd_unblock(args):
+    """Unblock a user or bot."""
+    from telethon.tl.functions.contacts import UnblockRequest
+
+    async with open_client() as client:
+        user = await _resolve_person(client, args.user)
+        _emit_json({"ok": bool(await client(UnblockRequest(user))), "user": _describe_user(user), "blocked": False})
+
+
+def _describe_contact(user):
+    return {**_describe_user(user), "phone": getattr(user, "phone", None),
+            "mutual": bool(getattr(user, "mutual_contact", False))}
+
+
+async def cmd_contacts(args):
+    """List your Telegram contacts; --search filters by name, username or phone."""
+    from telethon.tl.functions.contacts import GetContactsRequest
+
+    async with open_client() as client:
+        users = (await client(GetContactsRequest(0))).users
+        # You chose these names, unlike other display names, so they are good to cache.
+        for user in users:
+            _CACHE.upsert_from_listing(_entity_to_cache_dict(user))
+        _CACHE.save_atomic()
+        contacts = [_describe_contact(u) for u in users]
+        if args.search:
+            needle = args.search.casefold()
+            contacts = [c for c in contacts if needle in
+                        " ".join(str(c[k] or "") for k in ("name", "username", "phone")).casefold()]
+        _emit_json(sorted(contacts, key=lambda c: (c["name"] or "").casefold()))
+
+
+async def cmd_contact_add(args):
+    """
+    Add a contact, or rename an existing one. <user> can be a +phone that is not
+    on your list yet; Telegram then looks up its account.
+    """
+    from telethon.tl.functions.contacts import AddContactRequest, ImportContactsRequest
+    from telethon.tl.types import InputPhoneContact
+
+    if args.user.startswith("+") and args.share_phone:
+        raise ValueError("--share-phone needs a user, not a phone number")
+    async with open_client() as client:
+        if args.user.startswith("+"):
+            result = await client(ImportContactsRequest([InputPhoneContact(
+                0, args.user, args.first_name, args.last_name)]))
+            if not result.users:
+                _emit_json({"ok": False, "reason": "Telegram shows no account for this number"})
+                return
+            user = result.users[0]
+        else:
+            user = await _resolve_person(client, args.user)
+            result = await client(AddContactRequest(
+                user, args.first_name, args.last_name, phone="",
+                add_phone_privacy_exception=args.share_phone or None))
+            user = next((u for u in result.users if u.id == user.id), user)
+        if not getattr(user, "contact", False):
+            _emit_json({"ok": False, "reason": "Telegram did not save this contact; bots cannot be contacts"})
+            return
+        _CACHE.upsert_from_listing(_entity_to_cache_dict(user))
+        _CACHE.save_atomic()
+        _emit_json({"ok": True, "contact": _describe_contact(user)})
+
+
+async def cmd_contact_remove(args):
+    """Remove someone from your contacts. The chat with them stays."""
+    from telethon.tl.functions.contacts import DeleteContactsRequest
+
+    async with open_client() as client:
+        user = await _resolve_person(client, args.user)
+        if not getattr(user, "contact", False):
+            _emit_json({"ok": True, "changed": False, "user": _describe_user(user)})
+            return
+        await client(DeleteContactsRequest([user]))
+        _emit_json({"ok": True, "changed": True, "user": _describe_user(user)})
+
+
+async def cmd_profile(args):
+    """
+    Show your own profile, or change name, bio and photo. Username, phone number
+    and 2FA are left out on purpose: they are how the account is found and kept.
+    """
+    from telethon.tl.functions.account import UpdateProfileRequest
+    from telethon.tl.functions.photos import UploadProfilePhotoRequest
+    from telethon.tl.functions.users import GetFullUserRequest
+
+    photo = _picture(args.photo) if args.photo else None
+    texts = {k: v for k, v in (("first_name", args.first_name), ("last_name", args.last_name),
+                               ("about", args.about)) if v is not None}
+    if args.first_name is not None and not args.first_name.strip():
+        raise ValueError("--first-name cannot be empty")
+    async with open_client() as client:
+        async def set_photo():
+            await client(UploadProfilePhotoRequest(file=await client.upload_file(photo)))
+
+        # Telegram accepts unchanged values without saying so; `changed` must not list them.
+        full = await client(GetFullUserRequest("me"))
+        now = {"first_name": full.users[0].first_name, "last_name": full.users[0].last_name,
+               "about": full.full_user.about}
+        texts = {k: v for k, v in texts.items() if v != (now[k] or "")}
+        steps = [(", ".join(texts), lambda: client(UpdateProfileRequest(**texts)))] if texts else []
+        if photo:
+            steps.append(("photo", set_photo))
+        changed = await _apply_in_order(steps)
+        if changed:
+            full = await client(GetFullUserRequest("me"))
+        me = full.users[0]
+        _emit_json({"ok": True, "changed": ", ".join(changed).split(", ") if changed else [], "first_name": me.first_name, "last_name": me.last_name,
+                    "about": full.full_user.about, "username": me.username, "has_photo": bool(me.photo)})
+
+
+async def cmd_download_photo(args):
+    """Download the profile photo of a user, group or channel."""
+    async with open_client() as client:
+        entity = await resolve_chat_with_cache(client, args.chat)
+        out_dir = Path(args.out) if args.out else DOWNLOAD_DIR
+        out_dir.mkdir(parents=True, exist_ok=True)
+        # Named by ID: Telethon would take the name, extension included, from the chat's title.
+        path = await client.download_profile_photo(
+            entity, file=str(out_dir / f"{_entity_to_cache_dict(entity)['id']}.jpg"))
+        if path is None:
+            raise LookupError("this chat has no photo that you can see")
+        _emit_json({"ok": True, "path": str(path)})
+
+
 async def cmd_cache_list(args):
     """
     List all cached chat entries, sorted:
@@ -1070,9 +2430,9 @@ async def cmd_cache_clear(args):
 
 async def cmd_alias_add(args):
     """
-    Attach one or more aliases to a chat. <chat> goes through the FULL
-    resolver (including API fallback), so you can alias a chat the cache
-    has never seen — it'll be resolved and cached first, then aliased.
+    Attach one or more aliases to a chat. A chat the cache has never seen
+    works by @username, ID or link: it is resolved and cached first, then
+    aliased. An unknown bare name is refused, like in every outbound command.
 
     Output: JSON object with the chat id, name, and updated alias list.
     """
@@ -1296,7 +2656,7 @@ def build_parser():
     p.set_defaults(func=cmd_cache_clear)
 
     # --- alias-add: attach one or more aliases to a chat ---
-    p = sub.add_parser("alias-add", help="Add aliases to a chat (resolves via API if not cached)")
+    p = sub.add_parser("alias-add", help="Add aliases to a chat (use @username or ID if it is not cached)")
     p.add_argument("chat", help="Chat identifier (name, alias, or ID)")
     p.add_argument("aliases", nargs="+", help="One or more aliases to attach")
     p.set_defaults(func=cmd_alias_add)
@@ -1311,6 +2671,241 @@ def build_parser():
     p = sub.add_parser("alias-list", help="List aliases (for one chat, or all)")
     p.add_argument("chat", nargs="?", default=None, help="Optional chat identifier (cache-only)")
     p.set_defaults(func=cmd_alias_list)
+
+    # --- admins / rights: who may do what in a chat ---
+    p = sub.add_parser("admins", help="List a chat's administrators and their rights")
+    p.add_argument("chat", help="Group or channel")
+    p.set_defaults(func=cmd_admins)
+
+    p = sub.add_parser("rights", help="Show what one user or bot may do in a chat")
+    p.add_argument("chat", help="Group or channel")
+    p.add_argument("user", help="User or bot")
+    p.set_defaults(func=cmd_rights)
+
+    # --- create: new channel or group ---
+    p = sub.add_parser("create", help="Create a channel or group")
+    p.add_argument("title", help="Title of the new chat")
+    p.add_argument("--type", choices=("channel", "supergroup", "group"), required=True,
+                   help="group is a basic group, which has no individual administrator rights")
+    p.add_argument("--about", help="Description (channel and supergroup)")
+    p.set_defaults(func=cmd_create)
+
+    # --- promote / demote / add: change who may do what ---
+    p = sub.add_parser("promote", help="Give a user or bot exactly these administrator rights")
+    p.add_argument("chat", help="Group or channel")
+    p.add_argument("user", help="User or bot")
+    p.add_argument("--rights", help="Comma-separated, e.g. post,edit,delete; anything not named is removed")
+    p.add_argument("--title", help="Administrator title (default: keep the current one)")
+    p.add_argument("--allow-add-admins", action="store_true",
+                   help="Required besides naming add_admins, which lets them appoint more administrators")
+    p.add_argument("--basic-admin", action="store_true",
+                   help="Basic groups only: give the fixed administrator set")
+    p.set_defaults(func=cmd_promote)
+
+    p = sub.add_parser("demote", help="Take all administrator rights away")
+    p.add_argument("chat", help="Group or channel")
+    p.add_argument("user", help="User or bot")
+    p.set_defaults(func=cmd_demote)
+
+    p = sub.add_parser("add", help="Add a user or bot to a group or channel")
+    p.add_argument("chat", help="Group or channel")
+    p.add_argument("user", help="User or bot")
+    p.add_argument("--history", type=int, default=0,
+                   help="Basic groups only: how many earlier messages they can read (default 0)")
+    p.set_defaults(func=cmd_add)
+
+    # --- folders ---
+    p = sub.add_parser("folders", help="List chat folders")
+    p.set_defaults(func=cmd_folders)
+
+    p = sub.add_parser("folder-add", help="Put chats into a folder")
+    p.add_argument("folder", help="Folder title or ID")
+    p.add_argument("chats", nargs="+", help="One or more chats")
+    p.add_argument("--create", action="store_true", help="Create the folder if it does not exist")
+    p.set_defaults(func=cmd_folder_add)
+
+    p = sub.add_parser("folder-remove", help="Take chats out of a folder")
+    p.add_argument("folder", help="Folder title or ID")
+    p.add_argument("chats", nargs="+", help="One or more chats")
+    p.set_defaults(func=cmd_folder_remove)
+
+    # --- joining, leaving and moderation ---
+    p = sub.add_parser("join", help="Join a public chat or one behind an invite link")
+    p.add_argument("chat", help="Chat identifier")
+    p.set_defaults(func=cmd_join)
+
+    p = sub.add_parser("leave", help="Leave a group or channel")
+    p.add_argument("chat", help="Chat identifier")
+    p.set_defaults(func=cmd_leave)
+
+    p = sub.add_parser("kick", help="Remove a member; they can come back")
+    p.add_argument("chat", help="Group or channel")
+    p.add_argument("user", help="User or bot")
+    p.set_defaults(func=cmd_kick)
+
+    p = sub.add_parser("ban", help="Remove a user and keep them out")
+    p.add_argument("chat", help="Group or channel")
+    p.add_argument("user", help="User or bot")
+    p.add_argument("--hours", type=float, help="How long (default: for good)")
+    p.set_defaults(func=cmd_ban)
+
+    p = sub.add_parser("unban", help="Lift a ban or personal restrictions")
+    p.add_argument("chat", help="Group or channel")
+    p.add_argument("user", help="User or bot")
+    p.set_defaults(func=cmd_unban)
+
+    p = sub.add_parser("restrict", help="Take permissions from one supergroup member")
+    p.add_argument("chat", help="Group or channel")
+    p.add_argument("user", help="User or bot")
+    p.add_argument("--deny", required=True, help="Comma-separated, e.g. messages,media,links")
+    p.add_argument("--hours", type=float, help="How long (default: for good)")
+    p.set_defaults(func=cmd_restrict)
+
+    # --- chat settings ---
+    p = sub.add_parser("chat-edit", help="Change title, description, photo or public username")
+    p.add_argument("chat", help="Chat identifier")
+    p.add_argument("--title", help="New title")
+    p.add_argument("--about", help="New description (empty text removes it)")
+    p.add_argument("--photo", help="Picture file")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--username", help="Public username; anyone can then find and read the chat")
+    g.add_argument("--private", action="store_true", help="Remove the public username")
+    p.set_defaults(func=cmd_chat_edit)
+
+    p = sub.add_parser("to-supergroup", help="Convert a basic group for good; its ID changes")
+    p.add_argument("chat", help="Chat identifier")
+    p.add_argument("--confirm", action="store_true", help="Required: this cannot be undone")
+    p.set_defaults(func=cmd_to_supergroup)
+
+    p = sub.add_parser("invite-link", help="Show the invite link, or make another with --new")
+    p.add_argument("chat", help="Chat identifier")
+    p.add_argument("--new", action="store_true", help="Make an additional link")
+    p.add_argument("--title", help="Name of the new link, seen by administrators")
+    p.add_argument("--hours", type=float, help="Lifetime of the new link")
+    p.add_argument("--max-uses", type=int, help="How many people can use the new link")
+    p.add_argument("--approval", action="store_true", help="People who use the new link need approval")
+    p.set_defaults(func=cmd_invite_link)
+
+    p = sub.add_parser("invite-revoke", help="Stop an invite link from working")
+    p.add_argument("chat", help="Chat identifier")
+    p.add_argument("link", help="The invite link")
+    p.set_defaults(func=cmd_invite_revoke)
+
+    # --- your own view of a chat ---
+    p = sub.add_parser("mark-read", help="Mark a chat as read")
+    p.add_argument("chat", help="Chat identifier")
+    p.add_argument("--max-id", type=int, help="Only up to this message ID")
+    p.set_defaults(func=cmd_mark_read)
+
+    p = sub.add_parser("pin", help="Pin a message")
+    p.add_argument("chat", help="Chat identifier")
+    p.add_argument("--message-id", type=int, required=True, help="Message to pin")
+    p.add_argument("--notify", action="store_true", help="Notify the members")
+    p.add_argument("--only-me", action="store_true", help="Private chats: pin only on your side")
+    p.set_defaults(func=cmd_pin)
+
+    p = sub.add_parser("unpin", help="Unpin a message")
+    p.add_argument("chat", help="Chat identifier")
+    p.add_argument("--message-id", type=int, help="Message to unpin")
+    p.add_argument("--all", action="store_true", help="Unpin everything")
+    p.set_defaults(func=cmd_unpin)
+
+    p = sub.add_parser("mute", help="Mute notifications")
+    p.add_argument("chat", help="Chat identifier")
+    p.add_argument("--hours", type=float, help="How long (default: until unmute)")
+    p.set_defaults(func=cmd_mute)
+
+    p = sub.add_parser("unmute", help="Turn notifications back on")
+    p.add_argument("chat", help="Chat identifier")
+    p.set_defaults(func=cmd_unmute)
+
+    p = sub.add_parser("archive", help="Move a chat to the archive")
+    p.add_argument("chat", help="Chat identifier")
+    p.set_defaults(func=cmd_archive)
+
+    p = sub.add_parser("unarchive", help="Move a chat back to the main list")
+    p.add_argument("chat", help="Chat identifier")
+    p.set_defaults(func=cmd_unarchive)
+
+    # --- scheduled messages and special content ---
+    p = sub.add_parser("scheduled", help="List messages waiting to be sent")
+    p.add_argument("chat", help="Chat identifier")
+    p.set_defaults(func=cmd_scheduled)
+
+    p = sub.add_parser("scheduled-delete", help="Cancel scheduled messages")
+    p.add_argument("chat", help="Chat identifier")
+    p.add_argument("--message-ids", required=True, help="Comma-separated IDs from scheduled")
+    p.set_defaults(func=cmd_scheduled_delete)
+
+    p = sub.add_parser("send-location", help="Send a point on the map")
+    p.add_argument("chat", help="Chat identifier")
+    p.add_argument("--lat", type=float, required=True, help="Latitude")
+    p.add_argument("--lon", type=float, required=True, help="Longitude")
+    p.set_defaults(func=cmd_send_location)
+
+    p = sub.add_parser("send-contact", help="Send a contact card")
+    p.add_argument("chat", help="Chat identifier")
+    p.add_argument("--phone", required=True, help="Phone number")
+    p.add_argument("--first-name", required=True, help="First name")
+    p.add_argument("--last-name", default="", help="Last name")
+    p.set_defaults(func=cmd_send_contact)
+
+    p = sub.add_parser("poll", help="Send a poll")
+    p.add_argument("chat", help="Chat identifier")
+    p.add_argument("--question", required=True, help="The question")
+    p.add_argument("--option", action="append", required=True, help="One answer; repeat for each")
+    p.add_argument("--multiple", action="store_true", help="Allow several answers")
+    p.add_argument("--public", action="store_true", help="Show who voted for what")
+    p.add_argument("--quiz", type=int, metavar="N", help="Quiz mode; option N is correct")
+    p.set_defaults(func=cmd_poll)
+
+    p = sub.add_parser("start-bot", help="Start a bot, optionally with a parameter")
+    p.add_argument("bot", help="The bot")
+    p.add_argument("--param", help="Text after ?start= in the bot's link")
+    p.add_argument("--chat", help="Add the bot to this group and start it there")
+    p.set_defaults(func=cmd_start_bot)
+
+    # --- people and your own profile ---
+    p = sub.add_parser("block", help="Block a user or bot")
+    p.add_argument("user", help="User or bot")
+    p.set_defaults(func=cmd_block)
+
+    p = sub.add_parser("unblock", help="Unblock a user or bot")
+    p.add_argument("user", help="User or bot")
+    p.set_defaults(func=cmd_unblock)
+
+    p = sub.add_parser("contacts", help="List your contacts")
+    p.add_argument("--search", help="Filter by name, username or phone")
+    p.set_defaults(func=cmd_contacts)
+
+    p = sub.add_parser("contact-add", help="Add or rename a contact")
+    p.add_argument("user", help="User or bot")
+    p.add_argument("--first-name", required=True, help="First name")
+    p.add_argument("--last-name", default="", help="Last name")
+    p.add_argument("--share-phone", action="store_true", help="Let them see your phone number")
+    p.set_defaults(func=cmd_contact_add)
+
+    p = sub.add_parser("contact-remove", help="Remove a contact")
+    p.add_argument("user", help="User or bot")
+    p.set_defaults(func=cmd_contact_remove)
+
+    p = sub.add_parser("profile", help="Show or change your own profile")
+    p.add_argument("--first-name", help="New first name")
+    p.add_argument("--last-name", help="New last name (empty text removes it)")
+    p.add_argument("--about", help="New bio (empty text removes it)")
+    p.add_argument("--photo", help="Picture file for a new profile photo")
+    p.set_defaults(func=cmd_profile)
+
+    p = sub.add_parser("download-photo", help="Download a profile photo")
+    p.add_argument("chat", help="Chat identifier")
+    p.add_argument("--out", help="Output directory (default: the downloads folder)")
+    p.set_defaults(func=cmd_download_photo)
+
+    for name in ("send", "reply", "forward", "upload"):
+        sub.choices[name].add_argument("--at", help="Send later, e.g. 2026-12-31T09:00 (local time)")
+
+    for p in sub.choices.values():
+        p.add_argument("--show-tokens", action="store_true", help="Print bot tokens instead of hiding them")
 
     return parser
 
@@ -1333,6 +2928,8 @@ def main():
     os.umask(0o077)
     parser = build_parser()
     args = parser.parse_args()
+    global _SHOW_TOKENS
+    _SHOW_TOKENS = args.show_tokens
     try:
         asyncio.run(args.func(args))
     except Exception as e:
@@ -1341,7 +2938,6 @@ def main():
 
         # Structured ambiguity: surface candidates as first-class JSON
         # so agents / scripts can parse them without regex on the message.
-        from cache import AmbiguousMatchError
         if isinstance(e, AmbiguousMatchError):
             error_data["query"] = e.query
             error_data["candidates"] = e.candidates
@@ -1351,6 +2947,8 @@ def main():
         if _CACHE.warnings:
             error_data["warnings"] = list(_CACHE.warnings)
 
+        if not _SHOW_TOKENS:
+            error_data = _hide_bot_tokens(error_data)
         print(json.dumps(error_data), file=sys.stderr)
         sys.exit(1)
 

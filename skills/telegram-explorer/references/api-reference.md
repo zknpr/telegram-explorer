@@ -1,11 +1,12 @@
 # Telegram Client API Reference
 
-Complete reference for all subcommands of `telegram_client.py`.
+Reference for the subcommands of `scripts/telegram_client.py`.
 
 ## Global Behavior
 
 - All output is JSON to stdout
 - Errors are JSON to stderr with non-zero exit code
+- Bot tokens in any output are hidden unless `--show-tokens` is given
 - Error format: `{"error": "message", "type": "ExceptionType"}`
 - State directory: `$TELEGRAM_EXPLORER_HOME`, default `~/.config/telegram-explorer/` (`$XDG_CONFIG_HOME` respected)
   - `credentials.json`: `{"api_id": <int>, "api_hash": "<str>"}`; `TELEGRAM_API_ID` / `TELEGRAM_API_HASH` env vars take precedence
@@ -457,7 +458,7 @@ telegram_client.py buttons <chat> --message-id ID
 }
 ```
 
-Button `type` is one of `callback` (base64 `data`), `url`, `url_auth`, `switch_inline` (`query`), `text`.
+Button `type` is one of `callback` (base64 `data`), `url`, `url_auth`, `switch_inline` (`query`), `text`. Any other kind shows Telegram's own type name, with its `url` if it has one.
 
 ---
 
@@ -559,7 +560,7 @@ Wipe all cache entries. `--confirm` is required.
 
 ### `alias-add <chat> <alias1> [<alias2> ...]`
 
-Attach one or more aliases to a chat. `<chat>` goes through the full resolver including API fallback — so you can alias a chat the cache has never seen; it gets resolved and cached on the way in.
+Attach one or more aliases to a chat. A chat the cache has never seen works by `@username`, ID or link and is cached on the way in; an unknown bare name is refused, like in every outbound command.
 
 Duplicate aliases (case-insensitive) are silently skipped. The first-added casing is preserved.
 
@@ -660,7 +661,7 @@ Two error classes carry extra structured fields:
 
 **`AmbiguousMatchError`**: raised when a `<chat>` name can't be resolved to a single entry, which happens when:
 - two or more cached entries have the same name (case-insensitive). Display names are chosen by their owners and can be copied, so this always raises.
-- a partial name matches several entries and the command is outbound (`send`, `reply`, `forward` destination, `edit`, `delete`, `react`, `upload`, `click`, `alias-add`).
+- a partial name matches several entries and the command is outbound (all that change something, and the `forward` destination).
 - a partial name matches several entries, the command is a read, and no `last_used_at` difference breaks the tie.
 
 ```json
@@ -683,6 +684,144 @@ Callers should present `candidates` to the user and prompt for a more specific c
 
 Any operational subcommand that resolves a `<chat>` via a cache hit may find the cached ID stale (the chat was deleted, the user was blocked, etc.). On Telethon errors in the `PeerIdInvalidError | ChannelPrivateError | UsernameNotOccupiedError | UserIdInvalidError` class, the cache entry is dropped and resolution is retried once via the original query string. One retry max.
 
-Retry works for direct-ID forms (`@username`, `-100...`, `+phone`, `t.me/...`) and for plain-name resolutions that were originally resolved via API fallback. Plain-name resolutions that only matched via cache partial-match (the cached chat has no alias and the exact name the user typed isn't in `resolve_entity`'s syntactic forms) have no retry target — the Telethon error propagates to the caller.
+Retry works for direct-ID forms (`@username`, `-100...`, `+phone`, `t.me/...`) and in read commands for plain names that are also public usernames; outbound commands refuse those. Plain-name resolutions that only matched via cache partial-match (the cached chat has no alias and the exact name the user typed isn't in `resolve_entity`'s syntactic forms) have no retry target — the Telethon error propagates to the caller.
 
 The `last` keyword has no retry target since it was a pointer to a specific entry, not a name query. When a `last` resolution fails, the cache entry is still dropped but the error is a clear `LookupError("last-used chat no longer exists; cache entry removed")`.
+
+---
+
+## admins
+
+```bash
+telegram_client.py admins <chat>
+```
+
+```json
+{"chat": {"id": -1001234567890, "name": "Team"},
+ "admins": [{"id": 1, "name": "Ann", "username": "ann", "is_bot": false, "is_self": true, "in_chat": true,
+             "role": "owner", "rights": ["add_admins", "ban_users"], "title": null},
+            {"id": 2, "name": "Helper", "username": "helper_bot", "is_bot": true, "is_self": false, "in_chat": true,
+             "role": "admin", "rights": ["ban_users"], "title": null, "promoted_by": 1, "can_be_edited": true}]}
+```
+
+`rights` is `null` in basic groups, which have one fixed administrator set. Channels where you are
+not an administrator answer `ChatAdminRequiredError`.
+
+## rights
+
+```bash
+telegram_client.py rights <chat> <user>
+```
+
+`{chat, user, in_chat, role, ...}`. `role` is `owner`, `admin`, `member`, `restricted`, `banned` or
+`null` (not in the chat). Administrators have `rights`; members have `denied`, which joins the chat's
+default restrictions with their own.
+
+## create
+
+```bash
+telegram_client.py create <title> --type channel|supergroup|group [--about "Description"]
+```
+
+Output: `{"ok": true, "type": "supergroup", "chat": {"id": -1001234567890, "name": "Team"}}`. There is no
+command to delete a chat; use the Telegram app.
+
+## promote / demote
+
+```bash
+telegram_client.py promote <chat> <user> --rights post,edit,delete [--title "Editor"] [--allow-add-admins]
+telegram_client.py promote <chat> <user> --basic-admin
+telegram_client.py demote <chat> <user>
+```
+
+Rights: `change_info` (`info`), `post_messages` (`post`), `edit_messages` (`edit`), `delete_messages`
+(`delete`), `ban_users` (`ban`), `invite_users` (`invite`), `pin_messages` (`pin`), `manage_topics`
+(`topics`), `manage_call` (`calls`), `anonymous`, `post_stories`, `edit_stories`, `delete_stories`,
+`manage_direct_messages`, `manage_ranks`, `manage_linked_peers`, `manage_welcome_messages`, `other`, and `add_admins`, which also needs `--allow-add-admins`.
+
+`promote` replaces the whole set, so name the rights to keep as well. It prints `before`, `after`,
+`not_granted` and `added_by_telegram` (`other` always, `ban_users` for bots in channels). Telegram
+shows the old state for a moment after a change, so the commands read again for up to 8 seconds;
+if the new state still does not show, `ok` is false and `after` has `unconfirmed`. The current title
+is kept unless `--title` is given (supergroups only). A bot demoted in a channel leaves it. Rights newer than the installed Telethon
+can be neither named nor shown, so `promote` may switch them off unnoticed.
+
+## add
+
+```bash
+telegram_client.py add <chat> <user> [--history N]
+```
+
+`--history` is for basic groups: how many earlier messages the new member can read (default 0).
+
+## folders / folder-add / folder-remove
+
+```bash
+telegram_client.py folders
+telegram_client.py folder-add <folder> <chat>... [--create]
+telegram_client.py folder-remove <folder> <chat>...
+```
+
+`<folder>` is a title or ID. Shared folders are listed but not changed. A chat that is in a folder
+only through a rule (for example "all groups") comes back in `not_listed` and stays there. There is no
+command to delete a folder; use the Telegram app.
+
+## send / reply / forward / upload with --at
+
+`--at` takes an ISO time, local unless it has an offset, at least a minute ahead. The message object
+then has `scheduled_id` and `sends_at` in place of `id` and `date`: scheduled messages are numbered
+separately, so that number in `delete` or `edit` would name an unrelated message. `scheduled` prints the
+same objects. `scheduled-delete` answers `{"ok": false, "cancelled": [1], "not_scheduled": [4]}` when some
+IDs were not waiting.
+
+## join
+
+`{"ok": true, "joined": true, "chat": {...}}`, or `{"ok": true, "joined": false, "pending": true}` while an
+administrator has to approve. Some chats let people in only after a check by a bot: `ok` is then false and
+`verify_with` names the bot. The user has to join in the Telegram app.
+
+## kick / ban / unban / restrict
+
+Output: `{ok, changed, chat, user, before, after}`, with the states of `rights` and the same waiting as
+`promote`. Administrators are refused; `demote` them first. `--hours` goes from 0.02 to 8784; `until` in the
+year 2038 is Telegram's way of saying "for good".
+
+- `kick` bans and lifts the ban in supergroups and channels, because Telegram has nothing else there.
+  If the second half fails, the error says that they are still banned.
+- `restrict --deny` takes `send_messages` (`messages`), `send_media` (`media`), `embed_links` (`links`),
+  `send_polls` (`polls`), `change_info` (`info`), `invite_users` (`invite`), `pin_messages` (`pin`),
+  `manage_topics` (`topics`), and the finer `send_photos`, `send_docs`, `send_plain` and so on. Telegram adds
+  what belongs together: `messages` denies every kind of message.
+- Basic groups only have `kick`.
+
+## chat-edit
+
+Output: `{"ok": true, "changed": ["title", "about"], "chat": {...}}`. Values that were already set are not
+in `changed`. Each setting is its own request; when a later one fails, the error names the ones already
+changed. An empty `--about` removes the description.
+
+## to-supergroup
+
+Output: `{"ok": true, "old_id": -60, "chat": {"id": -1001234567890, "name": "Team"}}`. Aliases move to the
+new ID and message IDs start over.
+
+## invite-link / invite-revoke
+
+`{ok, new, link, title, expires, max_uses, uses, needs_approval}`. Revoking the main link makes Telegram
+replace it; the new one is in `replaced_by`.
+
+## mark-read / pin / unpin / mute / archive
+
+`mark-read` prints the `unread_count` that is left. `pin` and `unpin` print `{ok, chat, message_id, pinned}`,
+`mute` and `unmute` `{ok, chat, muted, until}`, `archive` and `unarchive` `{ok, chat, archived}`. An archived
+chat that isn't muted comes back to the main list on a new message.
+
+## contacts / contact-add / contact-remove
+
+A contact is `{id, name, username, is_bot, is_self, phone, mutual}`. `contact-add` answers `ok: false` with a
+`reason` when Telegram shows no account for a number, or saves nothing (bots).
+
+## profile
+
+`{ok, changed, first_name, last_name, about, username, has_photo}`. Options that are not given stay as
+they are. Pictures for `profile` and `chat-edit` go through the same check as `upload`.
