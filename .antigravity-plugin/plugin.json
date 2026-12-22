@@ -1,0 +1,27 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "telegram-explorer",
+  "displayName": "Unofficial Telegram Explorer",
+  "version": "1.1.0",
+  "description": "Unofficial Telegram client for AI coding agents: read, search, send, and manage messages, chats, channels, groups, and media on your own account via the Telegram API (Telethon). Includes a persistent chat cache with aliases.",
+  "logo": "assets/icon.png",
+  "suggestedPrompts": [
+    "What did I miss in my unread Telegram chats today?",
+    "Search my Telegram for a link someone sent me last week",
+    "Which devices are logged in to my Telegram account?"
+  ],
+  "author": {
+    "name": "zknpr",
+    "url": "https://github.com/zknpr"
+  },
+  "homepage": "https://github.com/zknpr/telegram-explorer",
+  "repository": "https://github.com/zknpr/telegram-explorer",
+  "license": "MIT",
+  "keywords": [
+    "telegram",
+    "telethon",
+    "messaging",
+    "chat",
+    "skills"
+  ]
+}

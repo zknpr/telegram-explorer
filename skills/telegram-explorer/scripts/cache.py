@@ -8,7 +8,7 @@ API fallback (step 6) is supplied by the caller as a callable.
 
 Schema:
     {
-      "version": 1,
+      "version": 2,
       "entries": {
         "<chat_id>": {
           "id": "<chat_id>",
@@ -16,7 +16,8 @@ Schema:
           "type": "<platform-specific>",
           "aliases": ["..."],
           "last_used_at": "<ISO timestamp or null>",
-          "first_seen_at": "<ISO timestamp>"
+          "first_seen_at": "<ISO timestamp>",
+          "guessed": true          (only while the name is unconfirmed)
         }
       }
     }
@@ -61,7 +62,7 @@ class Cache:
     empty if missing/corrupt).
     """
 
-    SCHEMA_VERSION = 1
+    SCHEMA_VERSION = 2
 
     def __init__(self, path):
         # Store the cache file path and the list of warnings generated during load
@@ -122,8 +123,14 @@ class Cache:
                 )
             return
         # Accept both empty and populated cache files.
-        self.version = data.get("version", self.SCHEMA_VERSION)
         self.entries = data.get("entries", {})
+        if data.get("version") != self.SCHEMA_VERSION:
+            # Version 1 didn't record which chats a read had found by trying a bare word
+            # as a username, so no used chat's name can be trusted for outbound commands
+            # until a listing or an explicit reference confirms it.
+            for entry in self.entries.values():
+                if entry.get("last_used_at"):
+                    entry["guessed"] = True
 
     def save_atomic(self):
         """
@@ -201,16 +208,22 @@ class Cache:
             # Existing entry: refresh mutable platform-side fields only.
             self.entries[key]["name"] = data.get("name", self.entries[key]["name"])
             self.entries[key]["type"] = data.get("type", self.entries[key]["type"])
+            self.entries[key].pop("guessed", None)
         else:
             # New entry from a listing: last_used_at stays None.
             self.entries[key] = self._base_entry(data)
 
-    def upsert_from_operation(self, data):
+    def upsert_from_operation(self, data, guessed=False):
         """
         Upsert an entry that was the target of an operational call (send,
         messages, reply, etc.). If new, create with last_used_at=now.
         If existing, refresh name/type and bump last_used_at to now; preserve
         aliases and first_seen_at.
+
+        guessed: the entity came from reading a bare word as a public username,
+        so its name is a stranger's until something else confirms the chat. New
+        entries keep that mark, and strict resolve() will not use it by name.
+        An explicit reference or a listing clears the mark.
 
         data: dict with at minimum 'id'; also 'name' and 'type' recommended.
         """
@@ -221,11 +234,38 @@ class Cache:
             self.entries[key]["name"] = data.get("name", self.entries[key]["name"])
             self.entries[key]["type"] = data.get("type", self.entries[key]["type"])
             self.entries[key]["last_used_at"] = now
+            if not guessed:
+                self.entries[key].pop("guessed", None)
         else:
             # New via operation: last_used_at set to now.
             entry = self._base_entry(data)
             entry["last_used_at"] = now
+            if guessed:
+                entry["guessed"] = True
             self.entries[key] = entry
+
+    def merge_migrated(self, old_id, new_data):
+        """
+        A basic group became a supergroup, which has a new ID. Replace the old
+        entry with the new one, so that the name matches one chat again.
+        Aliases and usage move over; `migrated_from` keeps the old ID, under
+        which the earlier history can still be read.
+        """
+        old = self.entries.pop(str(old_id), None)
+        known = [e for e in (old, self.entries.get(str(new_data["id"]))) if e]
+        # Both are the same chat, so one confirmed entry is enough. The conversion
+        # itself confirms nothing: a guessed name must not become usable by it.
+        guessed = bool(known) and all(e.get("guessed") for e in known)
+        self.upsert_from_listing(new_data)
+        new = self.entries[str(new_data["id"])]
+        if guessed:
+            new["guessed"] = True
+        new["migrated_from"] = str(old_id)
+        if old is None:
+            return
+        have = {a.lower() for a in new["aliases"]}
+        new["aliases"] += [a for a in old.get("aliases", []) if a.lower() not in have]
+        new["last_used_at"] = max((old.get("last_used_at"), new["last_used_at"]), key=self._parse_iso_safe)
 
     @staticmethod
     def looks_like_id(query):
@@ -291,7 +331,8 @@ class Cache:
         their message bumps their last_used_at, which makes recency an
         attacker-influenced signal. Hence: identical names never resolve
         silently, and `strict=True` (used for outbound commands) disables
-        the recency tiebreak altogether.
+        the recency tiebreak altogether, and raises AmbiguousMatchError when the
+        match (by name or `last`) is an entry marked `guessed`.
 
         Returns a dict shaped like a cache entry. Direct-ID pass-through
         dicts have '_synthetic': True and are not stored in the cache.
@@ -322,7 +363,10 @@ class Cache:
                 raise ValueError(
                     "`last` keyword: no operationally-used chat in cache"
                 )
-            return max(operated, key=lambda e: self._parse_iso_safe(e["last_used_at"]))
+            latest = max(operated, key=lambda e: self._parse_iso_safe(e["last_used_at"]))
+            if strict and latest.get("guessed"):
+                raise AmbiguousMatchError(query, self._candidates([latest]))
+            return latest
 
         q_lower = query.lower()
 
@@ -337,6 +381,8 @@ class Cache:
             e for e in self.entries.values()
             if e.get("name", "").lower() == q_lower
         ]
+        if strict and any(e.get("guessed") for e in exact_matches):
+            raise AmbiguousMatchError(query, self._candidates(exact_matches))
         if len(exact_matches) == 1:
             return exact_matches[0]
         if len(exact_matches) > 1:
@@ -349,6 +395,8 @@ class Cache:
             e for e in self.entries.values()
             if q_lower in e.get("name", "").lower()
         ]
+        if strict and any(e.get("guessed") for e in partial_matches):
+            raise AmbiguousMatchError(query, self._candidates(partial_matches))
         if len(partial_matches) == 1:
             return partial_matches[0]
         if len(partial_matches) > 1 and strict:

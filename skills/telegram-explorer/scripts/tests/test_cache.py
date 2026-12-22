@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from cache import Cache
+from cache import AmbiguousMatchError, Cache
 
 
 class TestCacheLoadSave(unittest.TestCase):
@@ -27,7 +27,7 @@ class TestCacheLoadSave(unittest.TestCase):
         # A cache pointing at a non-existent file should initialize empty.
         cache = Cache(self.cache_path)
         self.assertEqual(cache.entries, {})
-        self.assertEqual(cache.version, 1)
+        self.assertEqual(cache.version, 2)
 
     def test_save_then_load_roundtrip(self):
         # Save a cache with one entry, create a new Cache on the same path,
@@ -47,6 +47,27 @@ class TestCacheLoadSave(unittest.TestCase):
         self.assertIn("123", cache2.entries)
         self.assertEqual(cache2.entries["123"]["name"], "Test Chat")
 
+    def test_names_of_chats_used_before_version_2_need_confirming(self):
+        # Version 1 didn't record that a read had found @marco by guessing.
+        entries = {i: {"id": i, "name": name, "type": "user", "aliases": aliases, "last_used_at": used,
+                       "first_seen_at": "2026-04-21T12:00:00+00:00"}
+                   for i, name, aliases, used in (("1", "Marco X", ["boss"], "2026-04-21T12:00:00+00:00"),
+                                                  ("2", "Listed Only", [], None))}
+        self.cache_path.write_text(json.dumps({"version": 1, "entries": entries}))
+        cache = Cache(self.cache_path)
+        for reference in ("marco", "last"):
+            with self.assertRaises(AmbiguousMatchError) as caught:
+                cache.resolve(reference, strict=True)
+            self.assertEqual([c["id"] for c in caught.exception.candidates], ["1"])
+        # Control arms: reads, the user's own alias, and chats only seen in a listing.
+        self.assertEqual(cache.resolve("marco")["id"], "1")
+        self.assertEqual(cache.resolve("boss", strict=True)["id"], "1")
+        self.assertEqual(cache.resolve("listed", strict=True)["id"], "2")
+        # A listing confirms the chat, and saving doesn't bring the doubt back.
+        cache.upsert_from_listing({"id": "1", "name": "Marco X", "type": "user"})
+        cache.save_atomic()
+        self.assertEqual(Cache(self.cache_path).resolve("marco", strict=True)["id"], "1")
+
     def test_save_is_atomic_uses_temp_and_rename(self):
         # After a successful save, the target file exists AND no .tmp leftovers
         # linger in the directory. We glob because mkstemp injects random chars
@@ -63,7 +84,7 @@ class TestCacheLoadSave(unittest.TestCase):
         self.assertEqual(leftover_tmps, [])
 
     def test_saved_file_is_valid_json_with_expected_shape(self):
-        # The on-disk format must match the spec: {"version": 1, "entries": {...}}.
+        # The on-disk format must match the spec: {"version": 2, "entries": {...}}.
         cache = Cache(self.cache_path)
         cache.entries["1"] = {"id": "1", "name": "x", "type": "user",
                               "aliases": [], "last_used_at": None,
@@ -72,7 +93,7 @@ class TestCacheLoadSave(unittest.TestCase):
 
         with open(self.cache_path) as f:
             data = json.load(f)
-        self.assertEqual(data["version"], 1)
+        self.assertEqual(data["version"], 2)
         self.assertIn("entries", data)
         self.assertIn("1", data["entries"])
 
