@@ -10,7 +10,7 @@ over Telegram's MTProto client API, so the agent acts as you, not as a bot.
 **Unofficial.** This project is not affiliated with, endorsed by, or supported by Telegram. It
 uses the Telegram API with an `api_id` you create yourself.
 
-Packaged for Claude Code, Codex, and Gemini CLI. The skill itself is a plain
+Packaged for Claude Code, Codex, and Antigravity CLI. The skill itself is a plain
 [`SKILL.md`](skills/telegram-explorer/SKILL.md) folder, so any agent that reads Agent Skills
 can use it.
 
@@ -73,10 +73,17 @@ What the code enforces (see [Security model](#security-model) for details):
 |---|---|
 | Claude Code | `/plugin marketplace add zknpr/telegram-explorer` then `/plugin install telegram-explorer@telegram-explorer` |
 | Codex | `codex plugin marketplace add zknpr/telegram-explorer` then `codex plugin add telegram-explorer@telegram-explorer` |
-| Gemini CLI | `gemini extensions install https://github.com/zknpr/telegram-explorer` |
+| Antigravity CLI | `agy plugin install https://github.com/zknpr/telegram-explorer` |
+| Gemini CLI (replaced by Antigravity CLI; still served for paid API keys and enterprise licenses) | `gemini extensions install https://github.com/zknpr/telegram-explorer` |
 | Other Agent Skills harnesses | Copy or symlink `skills/telegram-explorer/` into the agent's skills directory (for example `~/.agents/skills/`) |
 
 A `.cursor-plugin/plugin.json` manifest is included but untested (see [Compatibility](#compatibility)).
+
+**Antigravity CLI:** its command sandbox has no network access and `uv` crashes in it, so Telegram commands have to run
+outside it, where `agy` asks for approval. Two exceptions to know about: non-interactive runs (`agy -p`) may run commands that only
+read without asking, and an allow rule for the script itself also allows `send`. Allow single commands instead, for
+example `command(uv run --locked --script <path>/telegram_client.py dialogs)`. `agy` also loads skills from
+`~/.agents/skills/`, so install this in one place only.
 
 ## Setup (once, in your own terminal)
 
@@ -159,7 +166,8 @@ Telegram session.
 |---|---|---|
 | Claude Code | `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json` | Validated with `claude plugin validate`, installed from GitHub (2.1.295) |
 | Codex | `.codex-plugin/plugin.json` (marketplace read from `.claude-plugin/marketplace.json`) | Installed from GitHub (0.162.0) |
-| Gemini CLI | `gemini-extension.json` | Installed from GitHub; skill discovered (0.32.1) |
+| Antigravity CLI | `.antigravity-plugin/plugin.json` | Validated with `agy plugin validate --strict`, installed; skill discovered and commands run without a Telegram login (1.6.1) |
+| Gemini CLI | `gemini-extension.json` | Installed from GitHub; skill discovered (0.32.1). Not retested since |
 | Cursor | `.cursor-plugin/plugin.json` | Validated against Cursor's published schema; not installed |
 | Others (OpenCode, …) | `skills/telegram-explorer/` | Untested |
 | Windows | — | Untested |
