@@ -265,7 +265,8 @@ Pass chats by the name the user uses; no need to run `dialogs` first. In order:
    partly match, reads take the most recently used one and outbound commands raise the error.
 5. Not cached: reads try it as a public username, outbound commands refuse it. A chat found that way
    is marked `guessed`: outbound commands answer with it as the only candidate until it is used by
-   ID or `@username`, so check with the user first.
+   ID or `@username`, so check with the user first. Chats used before v1.1.0 carry the same mark until
+   `dialogs` lists them.
 
 ### Cache location
 

@@ -633,7 +633,7 @@ Location: `cache.json` in the state directory (overridable via `TELEGRAM_CACHE_P
 Schema:
 ```json
 {
-  "version": 1,
+  "version": 2,
   "entries": {
     "<chat_id>": {
       "id": "<chat_id>",
@@ -675,7 +675,7 @@ Two error classes carry extra structured fields:
 
 **`AmbiguousMatchError`**: raised when a `<chat>` name can't be resolved to a single entry, which happens when:
 - two or more cached entries have the same name (case-insensitive). Display names are chosen by their owners and can be copied, so this always raises.
-- a partial name matches several entries and the command is outbound (all that change something, and the `forward` destination).
+- a partial name matches several entries and the command is outbound (all that change something, and both chats of `forward`).
 - a partial name matches several entries, the command is a read, and no `last_used_at` difference breaks the tie.
 
 ```json
@@ -776,8 +776,9 @@ telegram_client.py folder-add <folder> <chat>... [--create]
 telegram_client.py folder-remove <folder> <chat>...
 ```
 
-`<folder>` is a title or ID. Shared folders are listed but not changed. A chat that is in a folder
-only through a rule (for example "all groups") comes back in `not_listed` and stays there. There is no
+`<folder>` is a title or ID. Shared folders are listed but not changed. If a folder rule (for
+example "all groups") would keep a chat in, `folder-remove` adds it to the folder's exclusions, as Telegram's
+apps do. Chats that weren't in the folder come back in `not_listed`. There is no
 command to delete a folder; use the Telegram app.
 
 ## send / reply / forward / upload with --at

@@ -90,16 +90,15 @@ def _emit_json(data):
     When empty the original payload is printed directly so existing callers
     are not broken (no wrapping on the happy path).
     """
-    if not _SHOW_TOKENS:
-        data = _hide_bot_tokens(data)
     if _CACHE.warnings:
         # Wrap the result in an envelope only when warnings exist; otherwise
         # preserve the original shape (plain array or object) so existing
         # callers are not broken.
-        wrapped = {"warnings": list(_CACHE.warnings), "data": data}
-        print(json.dumps(wrapped, indent=2, ensure_ascii=False))
-    else:
-        print(json.dumps(data, indent=2, ensure_ascii=False))
+        data = {"warnings": list(_CACHE.warnings), "data": data}
+    if not _SHOW_TOKENS:
+        # After wrapping: warnings can quote titles that other people chose.
+        data = _hide_bot_tokens(data)
+    print(json.dumps(data, indent=2, ensure_ascii=False))
 
 
 class NotLoggedInError(RuntimeError):
@@ -1006,7 +1005,8 @@ async def cmd_forward(args):
     """
     at, repeat = _parse_at(args.at), _parse_repeat(args)
     async with open_client() as client:
-        from_entity = await resolve_chat_with_cache(client, args.from_chat, message_ids=True)
+        # Strict as well: a wrong source would hand someone else's message to <to_chat>.
+        from_entity = await resolve_chat_with_cache(client, args.from_chat, strict=True, message_ids=True)
         to_entity = await resolve_chat_with_cache(client, args.to_chat, strict=True)
         result = await client.forward_messages(to_entity, args.message_id, from_entity, schedule=at,
                                                schedule_repeat_period=repeat)
@@ -1762,6 +1762,15 @@ def _describe_folder(folder):
     }
 
 
+def _folder_rule(entity):
+    """Name of the folder rule that covers this kind of chat."""
+    from telethon.tl.types import User
+
+    if isinstance(entity, User):
+        return "bots" if entity.bot else "contacts" if entity.contact else "non_contacts"
+    return "broadcasts" if getattr(entity, "broadcast", False) else "groups"
+
+
 def _find_folder(folders, wanted):
     """One folder by numeric ID or exact title (case-insensitive), or None."""
     hits = [f for f in folders if str(f.id) == wanted] or \
@@ -1824,16 +1833,18 @@ async def cmd_folder_add(args):
 async def cmd_folder_remove(args):
     """
     Take chats out of a folder. The chats themselves are not touched. A chat that
-    is only there because of a folder rule is reported in `not_listed`.
+    a folder rule would bring back is excluded, as Telegram's own apps do.
     """
     from telethon.tl.functions.messages import UpdateDialogFilterRequest
     from telethon.tl.types import InputPeerSelf
     from telethon.utils import get_input_peer, get_peer_id
 
     async with open_client() as client:
-        wanted = {get_peer_id(get_input_peer(
-            await resolve_chat_with_cache(client, c, strict=True, touch=False), allow_self=False))
-            for c in args.chats}
+        wanted = {}
+        for c in args.chats:
+            entity = await resolve_chat_with_cache(client, c, strict=True, touch=False)
+            peer = get_input_peer(entity, allow_self=False)
+            wanted[get_peer_id(peer)] = (peer, _folder_rule(entity))
         folders = await _get_folders(client)
         folder = _find_folder(folders, args.folder)
         if folder is None:
@@ -1848,9 +1859,14 @@ async def cmd_folder_remove(args):
                 else:
                     kept.append(peer)
             setattr(folder, field, kept)
+        excluded = {get_peer_id(p) for p in folder.exclude_peers if not isinstance(p, InputPeerSelf)}
+        for pid, (peer, rule) in wanted.items():
+            if getattr(folder, rule) and pid not in excluded:
+                folder.exclude_peers.append(peer)
+                removed.add(pid)
         if removed:
             await client(UpdateDialogFilterRequest(folder.id, folder))
-        _emit_json({"ok": True, "removed": sorted(removed), "not_listed": sorted(wanted - removed),
+        _emit_json({"ok": True, "removed": sorted(removed), "not_listed": sorted(wanted.keys() - removed),
                     "folder": _describe_folder(folder)})
 
 
@@ -2311,7 +2327,7 @@ async def cmd_scheduled_delete(args):
 
     ids = [int(x) for x in args.message_ids.split(",")]
     async with open_client() as client:
-        chat = await resolve_chat_with_cache(client, args.chat, strict=True)
+        chat = await resolve_chat_with_cache(client, args.chat, strict=True, message_ids=True)
         waiting = {m.id for m in await client.get_messages(chat, limit=100, scheduled=True)}
         # Already sent or never there: an ordinary message ID must not look cancelled.
         missing = sorted(set(ids) - waiting)

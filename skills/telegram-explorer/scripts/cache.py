@@ -8,7 +8,7 @@ API fallback (step 6) is supplied by the caller as a callable.
 
 Schema:
     {
-      "version": 1,
+      "version": 2,
       "entries": {
         "<chat_id>": {
           "id": "<chat_id>",
@@ -16,7 +16,8 @@ Schema:
           "type": "<platform-specific>",
           "aliases": ["..."],
           "last_used_at": "<ISO timestamp or null>",
-          "first_seen_at": "<ISO timestamp>"
+          "first_seen_at": "<ISO timestamp>",
+          "guessed": true          (only while the name is unconfirmed)
         }
       }
     }
@@ -61,7 +62,7 @@ class Cache:
     empty if missing/corrupt).
     """
 
-    SCHEMA_VERSION = 1
+    SCHEMA_VERSION = 2
 
     def __init__(self, path):
         # Store the cache file path and the list of warnings generated during load
@@ -122,8 +123,14 @@ class Cache:
                 )
             return
         # Accept both empty and populated cache files.
-        self.version = data.get("version", self.SCHEMA_VERSION)
         self.entries = data.get("entries", {})
+        if data.get("version") != self.SCHEMA_VERSION:
+            # Version 1 didn't record which chats a read had found by trying a bare word
+            # as a username, so no used chat's name can be trusted for outbound commands
+            # until a listing or an explicit reference confirms it.
+            for entry in self.entries.values():
+                if entry.get("last_used_at"):
+                    entry["guessed"] = True
 
     def save_atomic(self):
         """

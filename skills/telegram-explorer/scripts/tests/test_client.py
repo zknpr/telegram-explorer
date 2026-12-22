@@ -312,6 +312,13 @@ class TestOutboundNeverGuessesARecipient(StateDirTestCase):
         self._send("marco")
         self.assertEqual(len(self.fake.sent), 2)
 
+    def test_forward_does_not_take_a_message_from_a_guessed_chat(self):
+        # The ID would pick some message of whoever owns @marco and hand it to a third person.
+        args = SimpleNamespace(from_chat="marco", to_chat="12345", message_id=5, at=None, repeat=None)
+        with self.assertRaises(LookupError):
+            run(tc.cmd_forward(args))
+        self.assertEqual(self.asked, [])
+
     def test_invalid_at_name_is_refused(self):
         self._assert_refused("@Marco Rossi")
         self.assertEqual(self.asked, [])
@@ -675,7 +682,8 @@ class TestGroupThatBecameASupergroup(RpcTestCase):
                             ["reply", "Team", "--message-id", "5", "--text", "x"],
                             ["react", "Team", "--message-id", "5", "--emoji", "x"], ["click", "Team", "--message-id", "5"],
                             ["buttons", "Team", "--message-id", "5"], ["download", "Team", "--message-id", "5"],
-                            ["forward", "Team", "Else", "--message-id", "5"]):
+                            ["forward", "Team", "Else", "--message-id", "5"],
+                            ["scheduled-delete", "Team", "--message-ids", "5"]):
                 tc._CACHE.entries = {"-1000000000051": dict(other)}
                 self.entry("-60", "group")
                 if duplicate:
@@ -752,6 +760,11 @@ class TestAdd(RpcTestCase):
             self.cli(self.client(UserBotError(None)), "add", CHANNEL, "9")
 
 
+def tc_peer(channel_id):
+    from telethon.tl import types
+    return types.InputPeerChannel(channel_id, 1)
+
+
 class TestFolders(RpcTestCase):
     def folder(self, **kw):
         from telethon.tl import types
@@ -781,8 +794,22 @@ class TestFolders(RpcTestCase):
         self.cli(c, "folder-add", "New", CHANNEL, "--create")
         self.assertEqual(c.sent("UpdateDialogFilterRequest")[0].filter.title.text, "New")
 
+    def test_remove_excludes_a_chat_that_a_rule_would_bring_back(self):
+        from telethon.utils import get_peer_id
+        for listed in (True, False):
+            chat = [tc_peer(50)] if listed else []
+            c = self.client(self.folder(include_peers=chat, bots=True))
+            out = self.cli(c, "folder-remove", "3", CHANNEL)
+            sent = c.sent("UpdateDialogFilterRequest")[0].filter
+            self.assertEqual(([get_peer_id(p) for p in sent.exclude_peers], sent.include_peers), ([int(CHANNEL)], []))
+            self.assertEqual((out["removed"], out["not_listed"]), ([int(CHANNEL)], []))
+        # Control arm: a rule for another kind of chat excludes nothing.
+        c = self.client(self.folder(include_peers=[tc_peer(50)], groups=None, bots=True))
+        self.cli(c, "folder-remove", "3", CHANNEL)
+        self.assertEqual(c.sent("UpdateDialogFilterRequest")[0].filter.exclude_peers, [])
+
     def test_remove_never_sends_the_request_that_deletes_the_folder(self):
-        c = self.client(self.folder())
+        c = self.client(self.folder(groups=None))
         out = self.cli(c, "folder-remove", "3", "9", CHANNEL)
         self.assertIsNotNone(c.sent("UpdateDialogFilterRequest")[0].filter)
         self.assertEqual((out["removed"], out["not_listed"]), ([9], [int(CHANNEL)]))
@@ -1524,6 +1551,13 @@ class TestBotTokensAreHidden(unittest.TestCase):
             tc.make_client = orig
         self.assertIn("1234567890:[bot token hidden", err.getvalue())
         self.assertNotIn(self.TOKEN, err.getvalue())
+
+    def test_hidden_in_warnings_too(self):
+        # They can quote the title of a community, which other people choose.
+        fake = SimpleNamespace(warnings=[f"the community '{self.TOKEN}' is not in this list"])
+        with unittest.mock.patch.object(tc, "_CACHE", fake):
+            self.assertNotIn(self.TOKEN, self._emit(False))
+            self.assertIn(self.TOKEN, self._emit(True))
 
     def test_ordinary_text_is_untouched(self):
         text = "call at 12345678:30, https://t.me/c/1234567890/42"
