@@ -93,7 +93,8 @@ telegram_client.py messages <chat> [--limit N] [--search "query"] [--min-id X] [
     "id": 42,
     "date": "2026-02-26T10:30:00+00:00",
     "sender_id": 123456789,
-    "text": "Hello world",
+    "text": "Hello world, see our site",
+    "links": [{"text": "our site", "url": "https://example.com/"}],
     "reply_to_msg_id": null,
     "media_type": null,
     "forward": null,
@@ -108,6 +109,15 @@ telegram_client.py messages <chat> [--limit N] [--search "query"] [--min-id X] [
 `buttons` is `null` or a list of inline buttons, same shape as the `buttons` subcommand output.
 
 **Media types:** `MessageMediaPhoto`, `MessageMediaDocument`, `MessageMediaWebPage`, `MessageMediaGeo`, `MessageMediaContact`, `MessageMediaPoll`
+
+`links` holds what `text` doesn't show: the real target of a labelled link, the user ID behind a mention
+without username (`tg://user?id=…`), and a `[link preview]` of a page the message doesn't mention. Plain URLs
+stay in `text` only.
+
+Formatted posts (headings, lists, tables, quotes) are printed as plain text. Media inside them shows as
+`[Photo]`, `[Video]` and so on, and content this version doesn't know as its Telegram type name. Two fields
+appear only when needed: `text_buttons` (buttons inside the text, same fields as `buttons` but without `row` and
+`col`) and `text_incomplete: true` (Telegram sent only part of the post).
 
 ---
 
@@ -274,9 +284,13 @@ telegram_client.py info <entity>
   "username": "johndoe",
   "phone": "+1234567890",
   "bot": false,
-  "verified": false
+  "verified": false,
+  "risky_unofficial_app": false
 }
 ```
+
+`risky_unofficial_app` is Telegram's own flag: `true` means this user has an unofficial app and messages to
+them may be less secure. If it can't be read, it is `"unknown: …"`.
 
 **Output for Channel/Chat:**
 ```json
@@ -458,7 +472,7 @@ telegram_client.py buttons <chat> --message-id ID
 }
 ```
 
-Button `type` is one of `callback` (base64 `data`), `url`, `url_auth`, `switch_inline` (`query`), `text`. Any other kind shows Telegram's own type name, with its `url` if it has one.
+Button `type` is one of `callback` (base64 `data`, and `requires_password` if it asks for the 2FA password), `url`, `url_auth`, `switch_inline` (`query`), `copy` (`copy_text`), `text`. Any other kind shows Telegram's own type name with the fields it carries. `click` refuses kinds it can't press.
 
 ---
 
@@ -825,3 +839,29 @@ A contact is `{id, name, username, is_bot, is_self, phone, mutual}`. `contact-ad
 
 `{ok, changed, first_name, last_name, about, username, has_photo}`. Options that are not given stay as
 they are. Pictures for `profile` and `chat-edit` go through the same check as `upload`.
+
+## --repeat
+
+`send`, `reply` and `forward` take `--repeat` together with `--at`. Telegram accepts only these periods:
+`daily`, `weekly`, `biweekly`, `monthly` (30 days), `quarterly` (91), `half-yearly` (182), `yearly` (365). It
+needs Telegram Premium. `scheduled` shows the period in `repeats`; `scheduled-delete` stops it.
+
+## transcribe
+
+`transcribe <chat> --message-id ID` prints `{ok, message_id, text}`. Telegram does the conversion and may pass
+the audio to Google (Telegram's privacy policy, 8.5). It waits up to about 30 seconds; after that `ok` is false,
+`pending` says so and `text` is unfinished. Without Premium, `free_transcriptions_left` counts down.
+
+## security
+
+Read-only. Prints `{ok, devices, websites, connected_bots, passkeys, two_step}`:
+
+- `devices`: `current`, `device`, `system`, `app`, `official_app`, `country`, `logged_in`, `last_active`,
+  `unconfirmed` (a new login nobody has confirmed), `waiting_for_password`.
+- `websites`: sites the account logged in to through a bot. `connected_bots`: bots that act on the account's
+  private chats, with their `rights`.
+- `two_step`: `password_set`, `recovery_email_set`, `recovery_email_unconfirmed`, `login_email_set`,
+  `reset_requested_for` (someone asked to reset the password).
+
+IP addresses, locations other than the country, email patterns and the password hint are never printed. A part
+that can't be read is `{"error": …}` and makes `ok` false.

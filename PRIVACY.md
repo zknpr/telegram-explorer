@@ -34,8 +34,12 @@ above. To also revoke the login, end the session under Telegram → Settings →
   [privacy policy](https://telegram.org/privacy) applies.
 - **Your AI provider** receives whatever the agent reads through the plugin, because command
   output becomes part of the agent's context. That can include messages, names, and media
-  descriptions belonging to other people. Your AI provider's terms and privacy policy apply to
+  descriptions belonging to other people. The `security` command shows it your logged-in devices with
+  their country, but no IP addresses. Your AI provider's terms and privacy policy apply to
   that data. Don't use the plugin on chats you aren't comfortable sharing with your AI provider.
+- **Google** may receive the audio of a voice or video message that you have the agent `transcribe`.
+  Telegram does the conversion and may rely on Google for it (Telegram's privacy policy, section 8.5).
+  The skill tells the agent to transcribe only when you ask.
 - **PyPI** serves the pinned Python dependencies once when you first run the plugin with uv. If
   no Python ≥ 3.11 is installed, uv also downloads one from GitHub (astral-sh/python-build-standalone).
 

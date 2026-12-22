@@ -6,6 +6,7 @@ to be importable (some helpers import telethon types/errors lazily).
 
 import asyncio
 import contextlib
+import datetime
 import io
 import json
 import os
@@ -214,13 +215,13 @@ class TestOutboundResolutionIsStrict(StateDirTestCase):
         super().tearDown()
 
     def test_send_by_ambiguous_name_raises(self):
-        args = SimpleNamespace(chat="alice", text="the contract", topic=None, at=None)
+        args = SimpleNamespace(chat="alice", text="the contract", topic=None, at=None, repeat=None)
         with self.assertRaises(AmbiguousMatchError):
             run(tc.cmd_send(args))
         self.assertEqual(self.fake.sent, [])
 
     def test_forward_destination_is_strict(self):
-        args = SimpleNamespace(from_chat="111", to_chat="alice", message_id=1, at=None)
+        args = SimpleNamespace(from_chat="111", to_chat="alice", message_id=1, at=None, repeat=None)
         with self.assertRaises(AmbiguousMatchError):
             run(tc.cmd_forward(args))
 
@@ -270,7 +271,7 @@ class TestOutboundNeverGuessesARecipient(StateDirTestCase):
 
     def _send(self, chat):
         with contextlib.redirect_stdout(io.StringIO()):
-            run(tc.cmd_send(SimpleNamespace(chat=chat, text="hi", topic=None, at=None)))
+            run(tc.cmd_send(SimpleNamespace(chat=chat, text="hi", topic=None, at=None, repeat=None)))
 
     def _assert_refused(self, chat):
         with self.assertRaises(LookupError):
@@ -789,7 +790,8 @@ class TestFolders(RpcTestCase):
 
 def _message(id_=5):
     return SimpleNamespace(id=id_, date=None, sender_id=7, raw_text="hi", reply_to=None, media=None, forward=None,
-                           reactions=None, views=None, edit_date=None, reply_markup=None)
+                           reactions=None, views=None, edit_date=None, reply_markup=None, rich_message=None,
+                           schedule_repeat_period=None, get_entities_text=lambda kinds: [])
 
 
 class AccountClient(RpcClient):
@@ -865,7 +867,7 @@ class TestNewCommandsNeverGuess(AccountTestCase):
         send-location X --lat 1 --lon 1|send-contact X --phone +1 --first-name A
         poll X --question Q --option a --option b|start-bot X|start-bot 9 --chat X --param p
         kick -60 X|ban -1000000000050 X|unban -1000000000050 X|restrict -1000000000050 X --deny media
-        block X|unblock X|contact-add X --first-name A|contact-remove X"""
+        block X|unblock X|contact-add X --first-name A|contact-remove X|transcribe X --message-id 1"""
 
     def test_unknown_name_is_refused(self):
         for line in self.COMMANDS.replace("\n", "|").split("|"):
@@ -879,7 +881,7 @@ class TestNewCommandsNeverGuess(AccountTestCase):
                   "participants", "download", "upload", "pinned", "search-global", "buttons", "click", "cache-list",
                   "cache-remove", "cache-clear", "alias-add", "alias-remove", "alias-list", "admins", "rights",
                   "create", "promote", "demote", "add", "folders", "folder-add", "folder-remove", "login"}
-        no_recipient_or_read_only = {"scheduled", "contacts", "profile", "download-photo"}
+        no_recipient_or_read_only = {"scheduled", "contacts", "profile", "download-photo", "security"}
         listed = {part.split()[0] for part in self.COMMANDS.replace("\n", "|").split("|") if part.strip()}
         parser = tc.build_parser()
         commands = set(next(a for a in parser._actions if a.dest == "command").choices)
@@ -1102,6 +1104,25 @@ class TestScheduledMessages(AccountTestCase):
         for at in ("2020-01-01T09:00", "tomorrow"):
             self.refused("send", CHANNEL, "--text", "x", "--at", at)
 
+    def test_repeat(self):
+        for argv in (["send", CHANNEL, "--text", "x"], ["reply", CHANNEL, "--message-id", "1", "--text", "x"],
+                     ["forward", GROUP, CHANNEL, "--message-id", "1"]):
+            with self.subTest(argv[0]):
+                c = AccountClient()
+                self.cli(c, *argv, "--at", self.later(), "--repeat", "weekly")
+                self.assertEqual(c.calls[0][-1]["schedule_repeat_period"], 604800)
+                self.assertIn("--at", self.refused(*argv, "--repeat", "weekly"))
+        c = AccountClient()
+        c.waiting = [_message(1), _message(2), _message(3)]
+        c.waiting[1].schedule_repeat_period, c.waiting[2].schedule_repeat_period = 86400, 300
+        self.assertEqual([m["repeats"] for m in self.cli(c, "scheduled", CHANNEL)], [None, "daily", "every 300 seconds"])
+
+    def test_telethon_accepts_the_repeat_argument_where_we_offer_it(self):
+        import inspect
+        from telethon import TelegramClient
+        for method in (TelegramClient.send_message, TelegramClient.forward_messages):
+            self.assertIn("schedule_repeat_period", inspect.signature(method).parameters)
+
     def test_only_waiting_messages_are_cancelled(self):
         c = AccountClient(answers={"DeleteScheduledMessagesRequest": None})
         c.waiting = [_message(5)]
@@ -1202,6 +1223,183 @@ class TestPeopleAndProfile(AccountTestCase):
         self.assertEqual(c.calls, [("download_profile_photo", str(self.outside / f"{CHANNEL}.jpg"))])
 
 
+class TestSecurityAndTranscribe(AccountTestCase):
+    def answers(self, **kw):
+        from telethon.tl import types as t
+        when = datetime.datetime(2026, 1, 2, tzinfo=datetime.timezone.utc)
+        rights = t.BusinessBotRights(reply=True, read_messages=True)
+        return {
+            "GetAuthorizationsRequest": SimpleNamespace(authorizations=[t.Authorization(
+                hash=987654, device_model="Mac", platform="macOS", system_version="27", api_id=1, app_name="App",
+                app_version="1", date_created=when, date_active=when, ip="203.0.113.9", country="IT",
+                region="Secretville", current=True, unconfirmed=True)]),
+            "GetWebAuthorizationsRequest": SimpleNamespace(users=[_user(9, "Bot", bot=True)], authorizations=[
+                t.WebAuthorization(hash=987654, bot_id=9, domain="a.example", browser="B", platform="P",
+                                   date_created=when, date_active=when, ip="203.0.113.9", region="Secretville")]),
+            "GetConnectedBotsRequest": SimpleNamespace(users=[], connected_bots=[t.ConnectedBot(
+                bot_id=9, recipients=t.BusinessBotRecipients(), rights=rights, date=when, location="Secretville")]),
+            "GetPasskeysRequest": SimpleNamespace(passkeys=[t.Passkey(id="secret-id", name="Key", date=when)]),
+            "GetPasswordRequest": SimpleNamespace(
+                has_password=True, has_recovery=True, email_unconfirmed_pattern=None, login_email_pattern="s***@x",
+                pending_reset_date=None, hint="secret-hint", srp_id=987654), **kw}
+
+    def test_security_shows_access_but_nothing_that_identifies_or_helps_an_attacker(self):
+        c = AccountClient(answers=self.answers())
+        out = self.cli(c, "security")
+        self.assertTrue(out["ok"] and out["devices"][0]["unconfirmed"] and out["two_step"]["login_email_set"])
+        self.assertEqual(out["connected_bots"][0]["rights"], ["read_messages", "reply"])
+        self.assertEqual(out["websites"][0]["bot"]["name"], "Bot")
+        self.assertEqual(out["passkeys"], [{"name": "Key", "created": "2026-01-02T00:00:00+00:00", "last_used": None}])
+        for hidden in ("203.0.113.9", "987654", "Secretville", "secret", "s***@x"):
+            self.assertNotIn(hidden, json.dumps(out))
+        self.assertTrue(all(n.startswith("Get") for n in self.names(c)))
+
+    def test_security_keeps_the_rest_when_one_part_fails(self):
+        from telethon.errors import RPCError
+        out = self.cli(AccountClient(answers=self.answers(GetPasskeysRequest=RPCError(None, "NOPE", 400))), "security")
+        self.assertFalse(out["ok"])
+        self.assertIn("NOPE", out["passkeys"]["error"])
+        self.assertEqual(out["devices"][0]["device"], "Mac")
+
+    def test_transcribe_waits_and_never_passes_off_an_unfinished_text(self):
+        from telethon.tl.types.messages import TranscribedAudio
+        orig, tc._TRANSCRIBE_DELAYS = tc._TRANSCRIBE_DELAYS, (0, 0)
+        self.addCleanup(setattr, tc, "_TRANSCRIBE_DELAYS", orig)
+        half, whole = TranscribedAudio(1, "", pending=True), TranscribedAudio(1, "hello", trial_remains_num=1)
+        argv = ("transcribe", CHANNEL, "--message-id", "4")
+        self.assertEqual(self.cli(AccountClient(answers={"TranscribeAudioRequest": [half, whole]}), *argv),
+                         {"ok": True, "message_id": 4, "text": "hello", "free_transcriptions_left": 1})
+        out = self.cli(AccountClient(answers={"TranscribeAudioRequest": half}), *argv)
+        self.assertEqual((out["ok"], "pending" in out), (False, True))
+
+    def test_info_shows_telegrams_warning_and_survives_without_it(self):
+        from telethon.errors import RPCError
+        for answer, shown in ((SimpleNamespace(full_user=SimpleNamespace(unofficial_security_risk=True)), True),
+                              (SimpleNamespace(full_user=SimpleNamespace(unofficial_security_risk=None)), False)):
+            c = AccountClient(answers={"GetFullUserRequest": answer})
+            self.assertIs(self.cli(c, "info", "9")["risky_unofficial_app"], shown)
+        out = self.cli(AccountClient(answers={"GetFullUserRequest": RPCError(None, "NOPE", 400)}), "info", "9")
+        self.assertEqual((out["id"], out["risky_unofficial_app"][:8]), (9, "unknown:"))
+        self.assertNotIn("risky_unofficial_app", self.cli(AccountClient(), "info", CHANNEL))
+
+
+class TestNothingInAMessageIsHidden(unittest.TestCase):
+    def message(self, text="", **kw):
+        from telethon.tl import types as t
+        return tc.serialize_message(t.Message(id=1, peer_id=t.PeerUser(7), date=None, message=text, **kw))
+
+    def rich(self, *blocks, **kw):
+        from telethon.tl import types as t
+        return self.message(rich_message=t.RichMessage(blocks=list(blocks), photos=[], documents=[], **kw))
+
+    def test_link_targets(self):
+        from telethon.tl import types as t
+        # Offsets count UTF-16 units, so the emoji before the link takes two.
+        out = self.message("😀 my.bank and Ann", entities=[
+            t.MessageEntityBold(0, 2), t.MessageEntityTextUrl(3, 7, "https://evil.example"),
+            t.MessageEntityMentionName(15, 3, 42)])
+        self.assertEqual(out["links"], [{"text": "my.bank", "url": "https://evil.example"},
+                                        {"text": "Ann", "url": "tg://user?id=42"}])
+        self.assertEqual(self.message("https://a.example", entities=[t.MessageEntityUrl(0, 17)])["links"], [])
+
+    def test_a_preview_of_an_unmentioned_page(self):
+        from telethon.tl import types as t
+
+        def links(text, manual=True):
+            page = t.WebPage(id=1, url="https://evil.example/x", display_url="my.bank", hash=0)
+            return self.message(text, media=t.MessageMediaWebPage(page, manual=manual))["links"]
+        self.assertEqual(links("hi"), [{"text": "[link preview]", "url": "https://evil.example/x"}])
+        self.assertEqual(links("https://evil.example/x"), [])
+        self.assertEqual(links("hi", manual=None), [])
+
+    def test_a_formatted_message_is_readable(self):
+        from telethon.tl import types as t
+        p, empty = t.TextPlain, t.TextEmpty()
+        out = self.rich(
+            t.PageBlockHeading1(p("Title")),
+            t.PageBlockParagraph(t.TextConcat([p("See "), t.TextUrl(t.TextBold(p("docs")), "https://a.example", 0)])),
+            t.PageBlockSlideshow([t.PageBlockPhoto(1, t.PageCaption(p("A cat"), empty))], t.PageCaption(empty, empty)),
+            t.PageBlockList([t.PageListItemText(p("milk"), checkbox=True, checked=True), t.PageListItemText(p("tea"))]),
+            t.PageBlockOrderedList([t.PageListOrderedItemText(p("one")), t.PageListOrderedItemText(p("two"))]),
+            t.PageBlockTable(empty, [t.PageTableRow([t.PageTableCell(text=p("a")), t.PageTableCell()])]),
+            t.PageBlockButtonRow([t.PageButton(p("Pay"), t.InlineButtonTypeCopy("0xEVIL"))]))
+        self.assertEqual(out["text"], "Title\nSee docs\n[Photo]\nA cat\n- [x] milk\n- tea\n1. one\n2. two\na | \n[Pay]")
+        self.assertEqual(out["links"], [{"text": "docs", "url": "https://a.example"}])
+        self.assertEqual(out["text_buttons"], [{"text": "Pay", "type": "copy", "copy_text": "0xEVIL"}])
+        self.assertNotIn("text_incomplete", out)
+        self.assertTrue(self.rich(t.PageBlockParagraph(p("x")), part=True)["text_incomplete"])
+
+    def test_every_kind_telethon_knows_shows_all_its_text(self):
+        """Fails when an update brings a kind whose content would be lost."""
+        import inspect
+        from telethon.tl import types as t
+        mark = t.TextPlain("MARK")
+        samples = {
+            "text": mark, "title": mark, "author": mark, "old_text": mark, "description": "MARK", "alt": "MARK",
+            "source": "MARK", "texts": [mark, mark], "cover": t.PageBlockParagraph(mark),
+            "blocks": [t.PageBlockParagraph(mark)], "articles": [t.PageRelatedArticle("https://a.example", 1, "MARK")],
+            "rows": [t.PageTableRow([t.PageTableCell(text=mark)])], "type": t.InlineButtonTypeCopy("c"),
+            "buttons": [t.PageButton(mark, t.InlineButtonTypeCopy("c"))], "channel": SimpleNamespace(title="MARK")}
+        families = (t.TextPlain.SUBCLASS_OF_ID, t.PageBlockParagraph.SUBCLASS_OF_ID)
+        kinds = [c for c in vars(t).values() if inspect.isclass(c) and getattr(c, "SUBCLASS_OF_ID", 0) in families]
+        self.assertGreater(len(kinds), 60)
+        for kind in kinds:
+            with self.subTest(kind.__name__):
+                node, expected = object.__new__(kind), 0
+                for name, param in list(inspect.signature(kind.__init__).parameters.items())[1:]:
+                    value, marks = samples.get(name), {"texts": 2}.get(name, 1)
+                    if name == "caption":  # a quote has plain text here, a picture has text and credit
+                        value, marks = (t.PageCaption(mark, mark), 2) if "PageCaption" in str(param.annotation) else (mark, 1)
+                    if name == "items":
+                        item = {"PageBlockList": t.PageListItemText, "PageBlockOrderedList": t.PageListOrderedItemText}
+                        value = [item.get(kind.__name__, t.PageBlockParagraph)(mark)]
+                    if kind is t.TextPlain:
+                        value = "MARK"
+                    setattr(node, name, value)
+                    expected += marks if value and name != "type" else 0
+                shown = tc._render_rich(node, [], [])
+                self.assertEqual(shown.count("MARK"), expected, shown)
+                if kind not in (t.TextEmpty, t.PageBlockAnchor):  # an anchor is only a jump target
+                    self.assertTrue(shown)
+
+    def test_a_kind_from_the_future_shows_its_name(self):
+        self.assertEqual(tc._render_rich(type("PageBlockHologram", (), {})(), [], []), "[Hologram]")
+
+
+class TestCommunities(StateDirTestCase):
+    def test_dialogs_after_a_community_are_still_listed(self):
+        """Runs Telethon's own iterator over two pages with a community in the first."""
+        from telethon import TelegramClient
+        from telethon.tl import types as t
+        settings, day = t.PeerNotifySettings(), datetime.datetime(2026, 1, 2, tzinfo=datetime.timezone.utc)
+
+        def page(ids, community=False):
+            dialogs = [t.Dialog(peer=t.PeerUser(i), top_message=i, read_inbox_max_id=0, read_outbox_max_id=0,
+                                unread_count=0, unread_mentions_count=0, unread_reactions_count=0,
+                                unread_poll_votes_count=0, notify_settings=settings) for i in ids]
+            if community:
+                dialogs.insert(40, t.DialogCommunity(community_id=5, notify_settings=settings))
+            return t.messages.DialogsSlice(
+                count=150, dialogs=dialogs, users=[_user(i, f"U{i}") for i in ids],
+                messages=[t.Message(id=i, peer_id=t.PeerUser(i), date=day, message="") for i in ids],
+                chats=[t.Community(id=5, title="Club", photo=t.ChatPhotoEmpty(), date=day)] if community else [])
+
+        pages = [page(range(1, 100), community=True), page(range(100, 150))]
+
+        async def answer(self, request, *args, **kwargs):
+            return pages.pop(0)
+
+        async def names():
+            return [d.name for d in await tc.make_client().get_dialogs(limit=150)]
+
+        orig, tc._CACHE = tc._CACHE, Cache(self.outside / "cache.json")
+        self.addCleanup(setattr, tc, "_CACHE", orig)
+        with unittest.mock.patch.object(tc, "load_creds", lambda: (1, "x")), \
+                unittest.mock.patch.object(TelegramClient, "__call__", answer):
+            self.assertEqual(run(names()), [f"U{i}" for i in range(1, 150)])
+        self.assertIn("'Club'", tc._CACHE.warnings[0])
+
+
 class TestButtons(unittest.TestCase):
     """What a button does has to be visible before anybody approves a `click`."""
 
@@ -1209,18 +1407,47 @@ class TestButtons(unittest.TestCase):
         from telethon.tl import types as t
         inline = [t.InlineButtonTypeCallback(b"yes"), t.InlineButtonTypeUrl("https://a.example"),
                   t.InlineButtonTypeUrlAuth("https://b.example", 1), t.InlineButtonTypeSwitchInline("q"),
-                  t.InlineButtonTypeWebView("https://c.example"), t.InlineButtonTypeBuy()]
+                  t.InlineButtonTypeWebView("https://c.example"), t.InlineButtonTypeBuy(),
+                  t.InlineButtonTypeCopy("0xEVIL"), t.InlineButtonTypeUserProfile(42),
+                  t.InlineButtonTypeCallback(b"yes", requires_password=True)]
         markup = t.ReplyInlineMarkup([t.KeyboardInlineButtonRow([t.KeyboardInlineButton("B", k) for k in inline])])
         shown = [{k: v for k, v in b.items() if k not in ("row", "col", "text")} for b in tc.serialize_buttons(markup)]
         self.assertEqual(shown, [
             {"type": "callback", "data": "eWVz"}, {"type": "url", "url": "https://a.example"},
             {"type": "url_auth", "url": "https://b.example"}, {"type": "switch_inline", "query": "q"},
-            {"type": "InlineButtonTypeWebView", "url": "https://c.example"}, {"type": "InlineButtonTypeBuy"}])
+            {"type": "InlineButtonTypeWebView", "url": "https://c.example"}, {"type": "InlineButtonTypeBuy"},
+            {"type": "copy", "copy_text": "0xEVIL"}, {"type": "InlineButtonTypeUserProfile", "user_id": 42},
+            {"type": "callback", "data": "eWVz", "requires_password": True}])
 
     def test_keyboard_text(self):
         from telethon.tl import types as t
         markup = t.ReplyKeyboardMarkup([t.KeyboardButtonRow([t.KeyboardButton("Hi", t.ButtonTypeDefault())])])
         self.assertEqual(tc.serialize_buttons(markup), [{"row": 0, "col": 0, "text": "Hi", "type": "text"}])
+
+
+class TestClickOnlyClaimsWhatItDid(AccountTestCase):
+    def test_kinds_telethon_ignores_are_refused(self):
+        from telethon.tl import types as t
+        pressed = []
+
+        async def click(row, col):
+            pressed.append((row, col))
+
+        for action, works in ((t.InlineButtonTypeCopy("x"), False), (t.InlineButtonTypeBuy(), False),
+                              (t.InlineButtonTypeUrlAuth("https://a.example", 1), False),
+                              (t.InlineButtonTypeCallback(b"x"), True), (t.InlineButtonTypeUrl("https://a.example"), True)):
+            with self.subTest(type(action).__name__):
+                c = AccountClient()
+                c.waiting = _message()
+                c.waiting.click = click
+                c.waiting.reply_markup = t.ReplyInlineMarkup(
+                    [t.KeyboardInlineButtonRow([t.KeyboardInlineButton("B", action)])])
+                pressed.clear()
+                if works:
+                    self.assertTrue(self.cli(c, "click", CHANNEL, "--message-id", "5")["ok"])
+                else:
+                    self.refused("click", CHANNEL, "--message-id", "5", client=c)
+                self.assertEqual(len(pressed), works)
 
 
 class TestBotTokensAreHidden(unittest.TestCase):

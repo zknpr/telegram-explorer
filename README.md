@@ -114,6 +114,8 @@ Ask your agent in plain language:
 - "Schedule 'Standup in 10 minutes' in *Dev Team* for tomorrow at 8:50."
 - "Make an invite link for *Project X* that works for five people and expires tonight."
 - "Who are the administrators of *Project X*, and what may each of them do?"
+- "What does Ann say in her last voice message?"
+- "Which devices are logged in to my Telegram account? Is anything unusual?"
 
 The agent runs the CLI and reads its JSON output. For the full command list, see
 [`SKILL.md`](skills/telegram-explorer/SKILL.md) and
@@ -139,7 +141,8 @@ an alias you define (`alias-add <chat> "mom"`). `last` refers to the most recent
 | Look-alike display name receives outbound content | Identical cached names always raise `AmbiguousMatchError`. Outbound commands never use the recency tiebreak, so several partial matches raise too. A name that isn't cached is refused instead of tried as a public username, and a chat that a read found that way can't be used by name until you confirm it. | A cached look-alike is still the only match when the real contact isn't cached. The skill tells the agent to confirm recipients given by name. |
 | Agent is talked into giving away control of a chat or the account | `add_admins` needs `--allow-add-admins`. Administrators can't be kicked or banned before `demote`. `leave` refuses chats you own. Username, phone number, 2FA, sessions, and deletion have no command. | The other administration commands run without a second check. Command approval in the harness is the real control. |
 | Bot tokens from BotFather end up in agent transcripts | Masked in all output | Only Telegram's token format is recognized. `--show-tokens` turns it off. |
-| A bot button hides where it leads | `buttons` shows the type and target of each button, and Telegram's own type name for kinds it doesn't know | The agent has to show it to you before `click`. |
+| A link, link preview, or button hides where it leads | `links` lists every target the text doesn't show. `buttons` shows the type and target of each button, including the text a copy button puts in the clipboard. Kinds it doesn't know appear under Telegram's own name. | The agent has to show it to you. |
+| Session or login abuse goes unnoticed | `security` lists devices, websites, connected bots, passkeys, and the 2FA status, without IP addresses | It only reports. Ending a session is up to you, in the app. |
 | Other local users read the session | Process umask `077`. Session and credentials files are `chmod 0600` on every run. | Root and backups are out of scope. |
 | Sender-named downloads planted in the working project (`conftest.py`, …) | Default download dir is outside the current directory. Telethon strips path components and won't overwrite existing files. | Passing `--out .` brings the risk back. |
 | Agent stuck on an interactive login prompt | Commands connect without Telethon's interactive `start()` and fail with `NotLoggedInError` | — |

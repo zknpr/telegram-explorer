@@ -176,7 +176,12 @@ def make_client():
     from telethon import TelegramClient
     api_id, api_hash = load_creds()
     HOME_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
-    client = TelegramClient(str(SESSION_PATH), api_id, api_hash)
+
+    class Client(TelegramClient):
+        async def __call__(self, request, *args, **kwargs):
+            return _without_communities(await super().__call__(request, *args, **kwargs))
+
+    client = Client(str(SESSION_PATH), api_id, api_hash)
     _restrict_permissions()
     # Disable default markdown parsing to prevent escaping special chars
     # like ! → \! in sent/edited messages.
@@ -204,6 +209,25 @@ async def open_client():
         yield client
     finally:
         await client.disconnect()
+
+
+def _without_communities(result):
+    """
+    Telethon 1.46 breaks on a chat list that contains one of Telegram's "communities": DialogCommunity
+    has no peer. Point each one at a chat that isn't there, which Telethon skips. Taking them out
+    would shorten the page, and Telethon reads a short page as the end of the list.
+    """
+    from telethon.tl.types import Community, PeerChannel
+
+    found = [d for d in getattr(result, "dialogs", None) or [] if type(d).__name__ == "DialogCommunity"]
+    if found:
+        titles = {c.id: c.title for c in result.chats if isinstance(c, Community)}
+        result.chats = [c for c in result.chats if not isinstance(c, Community)]
+        for dialog in found:
+            dialog.peer, dialog.top_message = PeerChannel(0), 0
+            _CACHE.warnings.append(f"the community {titles.get(dialog.community_id, dialog.community_id)!r} "
+                                   "is not in this list; communities are not supported yet")
+    return result
 
 
 async def resolve_entity(client, identifier):
@@ -488,6 +512,36 @@ def resolve_cached_only(query):
     return _CACHE.resolve_cached_only(query)
 
 
+def _describe_action(action):
+    """What a button does: its `type`, plus everything readable that this type carries."""
+    kind = type(action).__name__
+    if kind == "InlineButtonTypeCallback":
+        # data is bytes, encode as base64 for JSON safety
+        data = {"type": "callback", "data": base64.b64encode(action.data).decode("ascii") if action.data else None}
+        if action.requires_password:
+            data["requires_password"] = True
+        return data
+    if kind == "InlineButtonTypeUrl":
+        return {"type": "url", "url": action.url}
+    if kind == "InlineButtonTypeSwitchInline":
+        return {"type": "switch_inline", "query": action.query}
+    if kind == "InlineButtonTypeUrlAuth":
+        return {"type": "url_auth", "url": action.url}
+    if kind == "InlineButtonTypeCopy":
+        # The label is free text: it can show one address while another one gets copied.
+        return {"type": "copy", "copy_text": action.copy_text}
+    if kind == "ButtonTypeDefault":
+        return {"type": "text"}
+    # Never call an unknown kind "text": after Telethon renamed these classes, that made every
+    # button look harmless. Show Telegram's own name and whatever the button holds instead.
+    return {"type": kind, **{k: v for k, v in vars(action).items() if isinstance(v, (str, int))}}
+
+
+# Kinds that Telethon can press. It ignores the others without an error.
+_PRESSABLE = ("callback", "url", "switch_inline", "text", "InlineButtonTypeGame",
+              "ButtonTypeRequestPhone", "ButtonTypeRequestGeoLocation")
+
+
 def serialize_buttons(reply_markup):
     """
     Extract inline keyboard buttons from a message's reply_markup.
@@ -495,8 +549,9 @@ def serialize_buttons(reply_markup):
       - callback: has 'data' field (base64-encoded callback bytes)
       - url: has 'url' field
       - switch_inline: has 'query' field (inline query string)
+      - copy: has 'copy_text' field (what lands in the clipboard)
       - text: plain keyboard button with no extra data
-      - anything else: Telegram's type name, with 'url' if it has one
+      - anything else: Telegram's type name with the fields it carries
     Returns a flat list of button dicts with row/col indices for click targeting.
     Returns None if no reply_markup or no rows present.
     """
@@ -513,51 +568,102 @@ def serialize_buttons(reply_markup):
                 "text": btn.text,
             }
 
-            # --- Determine button type from Telethon class name ---
-            action = btn.type
-            btn_type = type(action).__name__
-
-            if btn_type == "InlineButtonTypeCallback":
-                # Callback button: data is bytes, encode as base64 for JSON safety
-                btn_data["type"] = "callback"
-                btn_data["data"] = base64.b64encode(action.data).decode("ascii") if action.data else None
-            elif btn_type == "InlineButtonTypeUrl":
-                # URL button: opens a link when clicked
-                btn_data["type"] = "url"
-                btn_data["url"] = action.url
-            elif btn_type == "InlineButtonTypeSwitchInline":
-                # Switch-inline button: triggers inline query in another chat
-                btn_data["type"] = "switch_inline"
-                btn_data["query"] = action.query
-            elif btn_type == "InlineButtonTypeUrlAuth":
-                # URL auth button: opens URL with authorization
-                btn_data["type"] = "url_auth"
-                btn_data["url"] = action.url
-            elif btn_type == "ButtonTypeDefault":
-                btn_data["type"] = "text"
-            else:
-                # Never call an unknown kind "text": after Telethon renamed these classes,
-                # that made every button look harmless. Show Telegram's own name instead.
-                btn_data["type"] = btn_type
-                if getattr(action, "url", None):
-                    btn_data["url"] = action.url
+            btn_data.update(_describe_action(btn.type))
 
             buttons.append(btn_data)
 
     return buttons if buttons else None
 
 
+_RICH_CONTENT = ("title", "author", "text", "cover", "rows", "items", "blocks", "articles", "description")
+
+
+def _render_rich(node, links, buttons):
+    """
+    Plain text of a node in Telegram's formatted messages (`rich_message`), adding the link targets
+    and buttons inside it to the two lists. A kind without content of its own, or one that is newer
+    than this code, shows as its type name: dropping it silently would hide part of the message.
+    """
+    def text(part):
+        return _render_rich(part, links, buttons)
+
+    kind = type(node).__name__
+    if node is None or kind in ("TextEmpty", "PageBlockAnchor"):
+        return ""
+    if isinstance(node, str):
+        return node
+    if isinstance(node, (list, tuple)):
+        return "\n".join(filter(None, map(text, node)))
+    if kind == "TextConcat":
+        return "".join(map(text, node.texts))
+    if kind == "TextCustomEmoji":
+        return node.alt
+    if kind in ("TextMath", "PageBlockMath"):
+        return node.source
+    if kind == "TextDiff":
+        return f"{text(node.text)} [was: {text(node.old_text)}]"
+    if kind == "PageBlockDivider":
+        return "---"
+    if kind == "PageBlockChannel":
+        return f"[Channel: {getattr(node.channel, 'title', None) or node.channel.id}]"
+    if kind in ("TextButton", "PageButton"):
+        label = text(node.text)
+        buttons.append({"text": label, **_describe_action(node.type)})
+        return f"[{label}]"
+    if kind == "PageBlockButtonRow":
+        return " ".join(map(text, node.buttons))
+    if kind == "PageCaption":
+        return "\n".join(filter(None, (text(node.text), text(node.credit))))
+    if kind == "PageTableRow":
+        return " | ".join(text(cell.text) for cell in node.cells)
+    if kind == "PageBlockOrderedList":
+        number = node.start if node.start is not None else len(node.items) if node.reversed else 1
+        lines = []
+        for item in node.items:
+            number = number if item.value is None else item.value
+            lines.append(f"{item.num or number}. {text(item)}")
+            number += -1 if node.reversed else 1
+        return "\n".join(lines)
+
+    shown = "\n".join(filter(None, (text(getattr(node, name, None)) for name in _RICH_CONTENT)))
+    if kind.startswith("PageList"):
+        shown = (f"[{'x' if node.checked else ' '}] " if node.checkbox else "") + shown
+        return shown if "Ordered" in kind else f"- {shown}"
+    if not any(hasattr(node, name) for name in _RICH_CONTENT):
+        shown = f"[{kind.removeprefix('PageBlock').removeprefix('Text')}]"  # e.g. [Photo]
+    target = {"TextEmail": "mailto:{0.email}", "TextPhone": "tel:{0.phone}",
+              "TextMentionName": "tg://user?id={0.user_id}"}.get(kind, "").format(node) or getattr(node, "url", None)
+    if target:
+        links.append({"text": shown, "url": target})
+    # A caption belongs under the picture, or is the source line of a quote.
+    return "\n".join(filter(None, (shown, text(getattr(node, "caption", None)))))
+
+
 def serialize_message(msg):
     """
     Convert a Telethon Message object into a JSON-serializable dict.
-    Extracts: id, date, sender_id, text, reply_to, media type, forward info,
-    reactions, views, edit_date, and inline keyboard buttons.
+    Extracts: id, date, sender_id, text, link targets, reply_to, media type,
+    forward info, reactions, views, edit_date, and inline keyboard buttons.
     """
+    from telethon.tl.types import MessageEntityMentionName, MessageEntityTextUrl
+
+    # Targets the text itself does not show; a plain URL is already readable in it.
+    links = [{"text": label, "url": getattr(e, "url", None) or f"tg://user?id={e.user_id}"}
+             for e, label in msg.get_entities_text((MessageEntityTextUrl, MessageEntityMentionName))]
+    text, text_buttons = msg.raw_text or "", []
+    if msg.rich_message:
+        rich = _render_rich(msg.rich_message.blocks, links, text_buttons)
+        text = "\n".join(filter(None, (text, rich)))
+    # The sender can attach a preview of a page that the message does not mention anywhere.
+    preview = getattr(getattr(msg.media, "webpage", None), "url", None) if getattr(msg.media, "manual", None) else None
+    if preview and preview not in text and all(preview != link["url"] for link in links):
+        links.append({"text": "[link preview]", "url": preview})
     data = {
         "id": msg.id,
         "date": msg.date.isoformat() if msg.date else None,
         "sender_id": msg.sender_id,
-        "text": msg.raw_text or "",
+        "text": text,
+        "links": links,
         "reply_to_msg_id": msg.reply_to.reply_to_msg_id if msg.reply_to else None,
     }
 
@@ -598,6 +704,11 @@ def serialize_message(msg):
 
     # --- Inline keyboard buttons: extract from reply_markup if present ---
     data["buttons"] = serialize_buttons(msg.reply_markup)
+    # Not in `buttons`: these have no row and column that `click` could use.
+    if text_buttons:
+        data["text_buttons"] = text_buttons
+    if msg.rich_message and msg.rich_message.part:
+        data["text_incomplete"] = True
 
     return data
 
@@ -826,11 +937,26 @@ def _parse_at(text):
     return at
 
 
+# The only intervals Telegram accepts, in seconds.
+_REPEAT = {name: days * 86400 for name, days in (
+    ("daily", 1), ("weekly", 7), ("biweekly", 14), ("monthly", 30), ("quarterly", 91), ("half-yearly", 182),
+    ("yearly", 365))}
+
+
+def _parse_repeat(args):
+    """--repeat in seconds, or None."""
+    if args.repeat and not args.at:
+        raise ValueError("--repeat needs --at for the first time to send; nothing was sent")
+    return _REPEAT.get(args.repeat)
+
+
 def _serialize_scheduled(msg):
     """Scheduled messages have their own numbering. Calling theirs `scheduled_id`
     keeps it out of `delete` or `edit`, where it would name an unrelated message."""
     data = serialize_message(msg)
-    return {"scheduled_id": data.pop("id"), "sends_at": data.pop("date"), **data}
+    period = msg.schedule_repeat_period
+    repeats = next((name for name, s in _REPEAT.items() if s == period), f"every {period} seconds") if period else None
+    return {"scheduled_id": data.pop("id"), "sends_at": data.pop("date"), "repeats": repeats, **data}
 
 
 def _emit_sent(msg, at):
@@ -840,10 +966,10 @@ def _emit_sent(msg, at):
 async def cmd_send(args):
     """
     Send a new text message to a chat.
-    --topic sends to a specific forum topic by its ID; --at schedules it.
+    --topic sends to a specific forum topic by its ID; --at schedules it, --repeat sends it again and again.
     Output: JSON object of the sent message.
     """
-    at = _parse_at(args.at)
+    at, repeat = _parse_at(args.at), _parse_repeat(args)
     async with open_client() as client:
         entity = await resolve_chat_with_cache(client, args.chat, strict=True)
         kwargs = {"entity": entity, "message": args.text, "parse_mode": None}
@@ -851,7 +977,7 @@ async def cmd_send(args):
             # reply_to=topic_id sends the message into that forum topic thread
             kwargs["reply_to"] = args.topic
         if at:
-            kwargs["schedule"] = at
+            kwargs["schedule"], kwargs["schedule_repeat_period"] = at, repeat
         msg = await client.send_message(**kwargs)
         _emit_sent(msg, at)
 
@@ -862,11 +988,11 @@ async def cmd_reply(args):
     --message-id is the target message, --text is the reply body.
     Output: JSON object of the sent reply message.
     """
-    at = _parse_at(args.at)
+    at, repeat = _parse_at(args.at), _parse_repeat(args)
     async with open_client() as client:
         entity = await resolve_chat_with_cache(client, args.chat, strict=True, message_ids=True)
         msg = await client.send_message(entity, args.text, reply_to=args.message_id, parse_mode=None,
-                                        schedule=at)
+                                        schedule=at, schedule_repeat_period=repeat)
         _emit_sent(msg, at)
 
 
@@ -877,11 +1003,12 @@ async def cmd_forward(args):
     <to_chat> is the destination.
     Output: JSON object of the forwarded message.
     """
-    at = _parse_at(args.at)
+    at, repeat = _parse_at(args.at), _parse_repeat(args)
     async with open_client() as client:
         from_entity = await resolve_chat_with_cache(client, args.from_chat, message_ids=True)
         to_entity = await resolve_chat_with_cache(client, args.to_chat, strict=True)
-        result = await client.forward_messages(to_entity, args.message_id, from_entity, schedule=at)
+        result = await client.forward_messages(to_entity, args.message_id, from_entity, schedule=at,
+                                               schedule_repeat_period=repeat)
         # forward_messages returns a list when given a single ID; unwrap it
         if isinstance(result, list):
             result = result[0]
@@ -936,14 +1063,25 @@ async def cmd_info(args):
     """
     Get detailed info about a Telegram entity (user, chat, or channel).
     <entity> can be a username, phone number, or numeric ID.
-    Output: JSON object with entity details.
+    Output: JSON object with entity details. For a user, `risky_unofficial_app` is Telegram's own
+    warning that they use an unofficial app and messages to them may be less secure.
     Side effect: upserts the entity into the cache as an operational use.
     """
+    from telethon.errors import RPCError
+    from telethon.tl.functions.users import GetFullUserRequest
+
     async with open_client() as client:
         # resolve_chat_with_cache already upserts on miss. If it's a cache
         # hit, we still want last_used_at bumped (which the wrapper does).
         entity = await resolve_chat_with_cache(client, args.entity)
-        _emit_json(serialize_entity(entity))
+        data = serialize_entity(entity)
+        if type(entity).__name__ == "User":
+            try:
+                full = await client(GetFullUserRequest(entity))
+                data["risky_unofficial_app"] = bool(full.full_user.unofficial_security_risk)
+            except RPCError as exc:  # the rest is still worth showing
+                data["risky_unofficial_app"] = f"unknown: {exc}"
+        _emit_json(data)
 
 
 async def cmd_participants(args):
@@ -1160,6 +1298,11 @@ async def cmd_click(args):
         if args.col >= len(rows[args.row].buttons):
             print(json.dumps({"error": f"Col {args.col} out of range (row {args.row} has {len(rows[args.row].buttons)} buttons)"}), file=sys.stderr)
             sys.exit(1)
+
+        kind = _describe_action(rows[args.row].buttons[args.col].type)["type"]
+        if kind not in _PRESSABLE:
+            raise ValueError(f"a {kind!r} button can't be pressed from here, so nothing was done; "
+                             "`buttons` shows what it holds")
 
         # --- Click the button; Telethon sends the callback query to the bot ---
         result = await msg.click(args.row, args.col)
@@ -2365,6 +2508,87 @@ async def cmd_profile(args):
                     "about": full.full_user.about, "username": me.username, "has_photo": bool(me.photo)})
 
 
+async def cmd_security(args):
+    """
+    Everything that can get into your account: logged-in devices, websites, bots connected to it,
+    passkeys, and whether two-step verification is on. Read-only. IP addresses, session hashes, email
+    patterns and the password hint stay out: output lands in agent transcripts.
+    Output: {ok, devices, websites, connected_bots, passkeys, two_step}; a part that could not be
+    read is {error} and makes `ok` false.
+    """
+    from telethon.errors import RPCError
+    from telethon.tl.functions import account
+
+    def when(date):
+        return date.isoformat() if date else None
+
+    def bot(users, bot_id):
+        return next((_describe_user(u) for u in users if u.id == bot_id), {"id": bot_id})
+
+    def devices(r):
+        return [{"current": bool(a.current), "device": a.device_model, "system": f"{a.platform} {a.system_version}".strip(),
+                 "app": f"{a.app_name} {a.app_version}".strip(), "official_app": bool(a.official_app),
+                 "country": a.country, "logged_in": when(a.date_created), "last_active": when(a.date_active),
+                 "unconfirmed": bool(a.unconfirmed), "waiting_for_password": bool(a.password_pending)}
+                for a in r.authorizations]
+
+    def websites(r):
+        return [{"domain": a.domain, "bot": bot(r.users, a.bot_id), "browser": a.browser, "system": a.platform,
+                 "logged_in": when(a.date_created), "last_active": when(a.date_active)} for a in r.authorizations]
+
+    def connected_bots(r):
+        return [{"bot": bot(r.users, b.bot_id), "rights": _flags_on(b.rights), "connected": when(b.date)}
+                for b in r.connected_bots]
+
+    def passkeys(r):
+        return [{"name": k.name, "created": when(k.date), "last_used": when(k.last_usage_date)} for k in r.passkeys]
+
+    def two_step(r):
+        return {"password_set": bool(r.has_password), "recovery_email_set": bool(r.has_recovery),
+                "recovery_email_unconfirmed": bool(r.email_unconfirmed_pattern),
+                "login_email_set": bool(r.login_email_pattern), "reset_requested_for": when(r.pending_reset_date)}
+
+    async with open_client() as client:
+        data = {"ok": True}
+        for request, describe in ((account.GetAuthorizationsRequest, devices),
+                                  (account.GetWebAuthorizationsRequest, websites),
+                                  (account.GetConnectedBotsRequest, connected_bots),
+                                  (account.GetPasskeysRequest, passkeys), (account.GetPasswordRequest, two_step)):
+            try:
+                data[describe.__name__] = describe(await client(request()))
+            except RPCError as exc:
+                data["ok"] = False
+                data[describe.__name__] = {"error": f"{type(exc).__name__}: {exc}"}
+        _emit_json(data)
+
+
+# Seconds to wait before each look at a transcription that Telegram is still working on.
+_TRANSCRIBE_DELAYS = (0, 1, 2, 3, 5, 8, 10)
+
+
+async def cmd_transcribe(args):
+    """
+    Turn a voice or video message into text. Telegram does the work and may pass the audio to
+    Google, so this resolves the chat as strictly as sending does.
+    Output: {ok, message_id, text}; `ok` is false with `pending` when Telegram needs longer.
+    """
+    from telethon.tl.functions.messages import TranscribeAudioRequest
+
+    async with open_client() as client:
+        chat = await resolve_chat_with_cache(client, args.chat, strict=True, message_ids=True)
+        for delay in _TRANSCRIBE_DELAYS:
+            await asyncio.sleep(delay)
+            result = await client(TranscribeAudioRequest(chat, args.message_id))
+            if not result.pending:
+                break
+        data = {"ok": not result.pending, "message_id": args.message_id, "text": result.text}
+        if result.pending:
+            data["pending"] = "Telegram is still transcribing, so the text is incomplete; run this again"
+        if result.trial_remains_num is not None:
+            data["free_transcriptions_left"] = result.trial_remains_num
+        _emit_json(data)
+
+
 async def cmd_download_photo(args):
     """Download the profile photo of a user, group or channel."""
     async with open_client() as client:
@@ -2901,8 +3125,20 @@ def build_parser():
     p.add_argument("--out", help="Output directory (default: the downloads folder)")
     p.set_defaults(func=cmd_download_photo)
 
+    p = sub.add_parser("security", help="Show what can get into your account (devices, websites, bots, passkeys, 2FA)")
+    p.set_defaults(func=cmd_security)
+
+    p = sub.add_parser("transcribe", help="Turn a voice or video message into text (Telegram may use Google for it)")
+    p.add_argument("chat", help="Chat identifier")
+    p.add_argument("--message-id", type=int, required=True, help="ID of the voice or video message")
+    p.set_defaults(func=cmd_transcribe)
+
     for name in ("send", "reply", "forward", "upload"):
         sub.choices[name].add_argument("--at", help="Send later, e.g. 2026-12-31T09:00 (local time)")
+    # Not for upload: Telethon's send_file does not pass it on.
+    for name in ("send", "reply", "forward"):
+        sub.choices[name].add_argument("--repeat", choices=_REPEAT, help="With --at: send again after every such "
+                                       "period (monthly is 30 days) until cancelled; needs Telegram Premium")
 
     for p in sub.choices.values():
         p.add_argument("--show-tokens", action="store_true", help="Print bot tokens instead of hiding them")
