@@ -645,7 +645,7 @@ def serialize_message(msg):
     Extracts: id, date, sender_id, text, link targets, reply_to, media type,
     forward info, reactions, views, edit_date, and inline keyboard buttons.
     """
-    from telethon.tl.types import MessageEntityMentionName, MessageEntityTextUrl
+    from telethon.tl.types import MessageEntityMentionName, MessageEntityTextUrl, MessageEntityUrl
 
     # Targets the text itself does not show; a plain URL is already readable in it.
     links = [{"text": label, "url": getattr(e, "url", None) or f"tg://user?id={e.user_id}"}
@@ -656,7 +656,8 @@ def serialize_message(msg):
         text = "\n".join(filter(None, (text, rich)))
     # The sender can attach a preview of a page that the message does not mention anywhere.
     preview = getattr(getattr(msg.media, "webpage", None), "url", None) if getattr(msg.media, "manual", None) else None
-    if preview and preview not in text and all(preview != link["url"] for link in links):
+    mentioned = {link["url"] for link in links} | {url for _, url in msg.get_entities_text(MessageEntityUrl)}
+    if preview and preview not in mentioned:
         links.append({"text": "[link preview]", "url": preview})
     data = {
         "id": msg.id,
@@ -1274,7 +1275,7 @@ async def cmd_click(args):
     """
     Click an inline keyboard button on a bot message.
     Targets a button by its row and column index (0-based, as shown by 'buttons' command).
-    Uses Telethon's Message.click(row, col) which handles the underlying
+    Uses the click() of Telethon's button, which handles the underlying
     GetBotCallbackAnswerRequest automatically.
     Output: JSON object with the bot's callback response (message and/or alert text).
     """
@@ -1305,7 +1306,11 @@ async def cmd_click(args):
                              "`buttons` shows what it holds")
 
         # --- Click the button; Telethon sends the callback query to the bot ---
-        result = await msg.click(args.row, args.col)
+        # Not msg.click(row, col): when the message also holds a poll, that votes for answer `row`.
+        pressable = await msg.get_buttons()
+        if not pressable:
+            raise RuntimeError("Telethon could not prepare the buttons of this message; nothing was done")
+        result = await pressable[args.row][args.col].click()
 
         # --- Build response from the callback answer ---
         response = {

@@ -1309,8 +1309,13 @@ class TestNothingInAMessageIsHidden(unittest.TestCase):
             page = t.WebPage(id=1, url="https://evil.example/x", display_url="my.bank", hash=0)
             return self.message(text, media=t.MessageMediaWebPage(page, manual=manual))["links"]
         self.assertEqual(links("hi"), [{"text": "[link preview]", "url": "https://evil.example/x"}])
-        self.assertEqual(links("https://evil.example/x"), [])
         self.assertEqual(links("hi", manual=None), [])
+        # Only the very same address counts as mentioned, not one that merely starts with it.
+        for text, hidden in (("https://evil.example/x", 0), ("https://evil.example/xy.my.bank", 1)):
+            page = t.WebPage(id=1, url="https://evil.example/x", display_url="my.bank", hash=0)
+            out = self.message(text, media=t.MessageMediaWebPage(page, manual=True),
+                               entities=[t.MessageEntityUrl(0, len(text))])
+            self.assertEqual(len(out["links"]), hidden, text)
 
     def test_a_formatted_message_is_readable(self):
         from telethon.tl import types as t
@@ -1336,13 +1341,24 @@ class TestNothingInAMessageIsHidden(unittest.TestCase):
         mark = t.TextPlain("MARK")
         samples = {
             "text": mark, "title": mark, "author": mark, "old_text": mark, "description": "MARK", "alt": "MARK",
-            "source": "MARK", "texts": [mark, mark], "cover": t.PageBlockParagraph(mark),
+            "source": "MARK", "credit": mark, "cells": [t.PageTableCell(text=mark)], "texts": [mark, mark], "cover": t.PageBlockParagraph(mark),
             "blocks": [t.PageBlockParagraph(mark)], "articles": [t.PageRelatedArticle("https://a.example", 1, "MARK")],
             "rows": [t.PageTableRow([t.PageTableCell(text=mark)])], "type": t.InlineButtonTypeCopy("c"),
             "buttons": [t.PageButton(mark, t.InlineButtonTypeCopy("c"))], "channel": SimpleNamespace(title="MARK")}
-        families = (t.TextPlain.SUBCLASS_OF_ID, t.PageBlockParagraph.SUBCLASS_OF_ID)
+        # Layout, media and IDs. A field that is neither here nor in the samples may hold text: decide which it is.
+        no_text = set("""
+            align_center align_left align_right allow_scrolling args audio_id autoplay bordered button_id checkbox checked
+            collapsed colspan compact date day_of_week document_id email full_width geo h header html kwargs language
+            long_date long_time loop name num open phone photo_id poster_photo_id author_photo_id published_date relative
+            reversed rowspan short_date short_time spoiler start striped style url user_id valign_bottom valign_middle
+            value video_id w webpage_id zoom users""".split())
+        members = (t.PageListItemText, t.PageListOrderedItemText, t.PageCaption, t.PageTableRow, t.PageTableCell,
+                   t.PageRelatedArticle, t.PageButton, t.TextPlain, t.PageBlockParagraph)
+        families = {c.SUBCLASS_OF_ID for c in members}
         kinds = [c for c in vars(t).values() if inspect.isclass(c) and getattr(c, "SUBCLASS_OF_ID", 0) in families]
-        self.assertGreater(len(kinds), 60)
+        self.assertGreater(len(kinds), 65)
+        fields = {name for c in kinds for name in list(inspect.signature(c.__init__).parameters)[1:]}
+        self.assertEqual(fields - no_text - set(samples) - {"items", "caption", "credit", "cells"}, set())
         for kind in kinds:
             with self.subTest(kind.__name__):
                 node, expected = object.__new__(kind), 0
@@ -1419,6 +1435,13 @@ class TestButtons(unittest.TestCase):
             {"type": "copy", "copy_text": "0xEVIL"}, {"type": "InlineButtonTypeUserProfile", "user_id": 42},
             {"type": "callback", "data": "eWVz", "requires_password": True}])
 
+    def test_no_kind_can_overwrite_the_label_or_position(self):
+        import inspect
+        from telethon.tl import types as t
+        for name, kind in vars(t).items():
+            if inspect.isclass(kind) and name.startswith(("InlineButtonType", "ButtonType")):
+                self.assertFalse({"text", "row", "col", "type"} & set(inspect.signature(kind.__init__).parameters), name)
+
     def test_keyboard_text(self):
         from telethon.tl import types as t
         markup = t.ReplyKeyboardMarkup([t.KeyboardButtonRow([t.KeyboardButton("Hi", t.ButtonTypeDefault())])])
@@ -1430,8 +1453,11 @@ class TestClickOnlyClaimsWhatItDid(AccountTestCase):
         from telethon.tl import types as t
         pressed = []
 
-        async def click(row, col):
-            pressed.append((row, col))
+        async def click():
+            pressed.append(1)
+
+        async def get_buttons():
+            return [[SimpleNamespace(click=click)]]
 
         for action, works in ((t.InlineButtonTypeCopy("x"), False), (t.InlineButtonTypeBuy(), False),
                               (t.InlineButtonTypeUrlAuth("https://a.example", 1), False),
@@ -1439,7 +1465,7 @@ class TestClickOnlyClaimsWhatItDid(AccountTestCase):
             with self.subTest(type(action).__name__):
                 c = AccountClient()
                 c.waiting = _message()
-                c.waiting.click = click
+                c.waiting.get_buttons = get_buttons
                 c.waiting.reply_markup = t.ReplyInlineMarkup(
                     [t.KeyboardInlineButtonRow([t.KeyboardInlineButton("B", action)])])
                 pressed.clear()
@@ -1448,6 +1474,21 @@ class TestClickOnlyClaimsWhatItDid(AccountTestCase):
                 else:
                     self.refused("click", CHANNEL, "--message-id", "5", client=c)
                 self.assertEqual(len(pressed), works)
+
+
+    def test_a_button_under_a_poll_is_pressed_instead_of_voting(self):
+        from telethon.tl import types as t
+        text = t.TextWithEntities("Q", [])
+        c = AccountClient(answers={"GetBotCallbackAnswerRequest": t.messages.BotCallbackAnswer(cache_time=0),
+                                   "SendVoteRequest": None})
+        c.waiting = t.Message(
+            id=5, peer_id=t.PeerChannel(50), date=None, message="", media=t.MessageMediaPoll(
+                t.Poll(id=1, question=text, answers=[t.PollAnswer(text, b"0")], hash=0), t.PollResults()),
+            reply_markup=t.ReplyInlineMarkup([t.KeyboardInlineButtonRow(
+                [t.KeyboardInlineButton("B", t.InlineButtonTypeCallback(b"x"))])]))
+        c.waiting._client, c.waiting._input_chat = c, t.InputPeerChannel(50, 1)
+        self.cli(c, "click", CHANNEL, "--message-id", "5")
+        self.assertEqual((len(c.sent("GetBotCallbackAnswerRequest")), len(c.sent("SendVoteRequest"))), (1, 0))
 
 
 class TestBotTokensAreHidden(unittest.TestCase):
