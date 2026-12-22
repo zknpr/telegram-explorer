@@ -658,6 +658,36 @@ class TestGroupThatBecameASupergroup(RpcTestCase):
         self.assertEqual(c.messages, [50])
         self.assertEqual(tc._CACHE.resolve("crew")["id"], CHANNEL)
 
+    def test_conversion_does_not_confirm_a_guessed_name(self):
+        for duplicate in (False, True):
+            for command in (["send", "Team", "--text", "hi"], ["messages", "Team"]):
+                tc._CACHE.entries = {}
+                self.entry("-60", "group", guessed=True, last_used_at="2026-05-01T10:00:00+00:00")
+                if duplicate:
+                    self.entry(CHANNEL, "channel", guessed=True, last_used_at="2026-05-02T10:00:00+00:00")
+                with self.subTest(command=command[0], duplicate=duplicate):
+                    c = self.client()
+                    if command[0] == "send":
+                        with self.assertRaises(tc.AmbiguousMatchError):
+                            self.send(c, "Team")
+                        self.assertEqual(c.messages, [])
+                    else:
+                        self.cli(c, *command)
+                    self.assertEqual(list(tc._CACHE.entries), [CHANNEL])
+                    with self.assertRaises(tc.AmbiguousMatchError):
+                        tc._CACHE.resolve("Team", strict=True)
+
+    def test_a_confirmed_entry_on_either_side_of_the_conversion_counts(self):
+        # Control arm: Telegram's pointer says that both are the same chat.
+        for old, new in ((True, False), (False, True)):
+            tc._CACHE.entries = {}
+            self.entry("-60", "group", **({"guessed": True} if old else {}))
+            self.entry(CHANNEL, "channel", **({"guessed": True} if new else {}))
+            with self.subTest(old_guessed=old, new_guessed=new):
+                c = self.client()
+                self.send(c, "Team")
+                self.assertEqual(c.messages, [50])
+
     def test_old_id_is_refused_for_outbound_because_message_ids_differ(self):
         c = self.client()
         with self.assertRaisesRegex(ValueError, CHANNEL):

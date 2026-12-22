@@ -252,8 +252,14 @@ class Cache:
         which the earlier history can still be read.
         """
         old = self.entries.pop(str(old_id), None)
+        known = [e for e in (old, self.entries.get(str(new_data["id"]))) if e]
+        # Both are the same chat, so one confirmed entry is enough. The conversion
+        # itself confirms nothing: a guessed name must not become usable by it.
+        guessed = bool(known) and all(e.get("guessed") for e in known)
         self.upsert_from_listing(new_data)
         new = self.entries[str(new_data["id"])]
+        if guessed:
+            new["guessed"] = True
         new["migrated_from"] = str(old_id)
         if old is None:
             return
