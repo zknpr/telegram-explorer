@@ -79,11 +79,11 @@ What the code enforces (see [Security model](#security-model) for details):
 
 A `.cursor-plugin/plugin.json` manifest is included but untested (see [Compatibility](#compatibility)).
 
-**Antigravity CLI:** its command sandbox has no network access and `uv` crashes in it, so Telegram commands have to run
-outside it, where `agy` asks for approval. Two exceptions to know about: non-interactive runs (`agy -p`) may run commands that only
-read without asking, and an allow rule for the script itself also allows `send`. Allow single commands instead, for
-example `command(uv run --locked --script <path>/telegram_client.py dialogs)`. `agy` also loads skills from
-`~/.agents/skills/`, so install this in one place only.
+**Antigravity CLI:** its command sandbox has no network access, and on macOS `uv` crashes in it, so Telegram
+commands have to run outside it. According to its documentation, `agy` then asks for approval. Non-interactive runs
+(`agy -p`) can't ask, so `agy` decides by itself: in our checks it mostly let `dialogs` run and refused `send`. That
+is a judgement, not a guarantee. Don't add an allow rule for the script as a whole: it also allows `send`. `agy` also
+loads skills from `~/.agents/skills/`, so install this in one place only.
 
 ## Setup (once, in your own terminal)
 
